@@ -1,6 +1,7 @@
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 -- Services
 local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
 local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
@@ -18,6 +19,7 @@ local customCursor = nil
 -- ESP
 local ESPEnabled = false
 local ESPColor = Color3.fromRGB(255, 0, 0)
+local RainbowESP = false
 local ESPTransparency = 0.5
 local ESPObjects = {}
 local ESPUpdateConnection = nil
@@ -702,8 +704,14 @@ local function SetupESPPlayer(Player)
 end
 
 local function UpdateNormalESP()
+    local Color = ESPColor
+
+    if RainbowESP then
+        Color = Color3.fromHSV((tick() % 5) / 5, 1, 1)
+    end
+
     for Player, ESP in pairs(ESPObjects) do
-        UpdateESPObject(Player, ESP, ESPEnabled, ESPColor, ESPTransparency)
+        UpdateESPObject(Player, ESP, ESPEnabled, Color, ESPTransparency)
     end
 end
 
@@ -776,6 +784,83 @@ end)
 for _, Player in ipairs(Players:GetPlayers()) do
     SetupESPPlayer(Player)
 end
+
+-- Scroll Zoom
+local ScrollZoomEnabled = false
+local ScrollZoomOriginalFOV = nil
+local ScrollZoomCurrentFOV = nil
+local ScrollZoomActionName = "MOUSED_ScrollZoomAction"
+local ScrollZoomRenderName = "MOUSED_ScrollZoomRender"
+
+local function DisableScrollZoom()
+    if not ScrollZoomEnabled then
+        return
+    end
+
+    ScrollZoomEnabled = false
+    ContextActionService:UnbindAction(ScrollZoomActionName)
+    RunService:UnbindFromRenderStep(ScrollZoomRenderName)
+
+    local CurrentCamera = Workspace.CurrentCamera
+    if CurrentCamera and ScrollZoomOriginalFOV then
+        CurrentCamera.FieldOfView = ScrollZoomOriginalFOV
+    end
+
+    ScrollZoomOriginalFOV = nil
+    ScrollZoomCurrentFOV = nil
+end
+
+local function EnableScrollZoom()
+    if ScrollZoomEnabled then
+        return
+    end
+
+    local CurrentCamera = Workspace.CurrentCamera
+    if not CurrentCamera then
+        return
+    end
+
+    ScrollZoomEnabled = true
+    ScrollZoomOriginalFOV = CurrentCamera.FieldOfView
+    ScrollZoomCurrentFOV = ScrollZoomOriginalFOV
+
+    ContextActionService:BindActionAtPriority(
+        ScrollZoomActionName,
+        function(_, State, Input)
+            if not ScrollZoomEnabled or State ~= Enum.UserInputState.Change then
+                return Enum.ContextActionResult.Pass
+            end
+
+            if UserInputService:GetFocusedTextBox() then
+                return Enum.ContextActionResult.Pass
+            end
+
+            ScrollZoomCurrentFOV = math.clamp(
+                ScrollZoomCurrentFOV - Input.Position.Z * 5,
+                10,
+                math.max(10, ScrollZoomOriginalFOV)
+            )
+
+            return Enum.ContextActionResult.Sink
+        end,
+        false,
+        3000,
+        Enum.UserInputType.MouseWheel
+    )
+
+    RunService:BindToRenderStep(
+        ScrollZoomRenderName,
+        Enum.RenderPriority.Camera.Value + 10,
+        function()
+            local CameraNow = Workspace.CurrentCamera
+            if CameraNow and ScrollZoomCurrentFOV then
+                CameraNow.FieldOfView = ScrollZoomCurrentFOV
+            end
+        end
+    )
+end
+
+table.insert(ExtraCleanups, DisableScrollZoom)
 
 -- Setting up the UI
 local Window = Rayfield:CreateWindow({
@@ -1970,6 +2055,19 @@ OthersTab:CreateToggle({
     end,
 })
 
+OthersTab:CreateToggle({
+    Name = "Scroll Zoom",
+    CurrentValue = false,
+    Flag = "ScrollZoomToggle",
+    Callback = function(Value)
+        if Value then
+            EnableScrollZoom()
+        else
+            DisableScrollZoom()
+        end
+    end,
+})
+
 OthersTab:CreateButton({
     Name = "Click TP (Tool)",
     Callback = function()
@@ -2513,54 +2611,176 @@ OthersTab:CreateToggle({
     end,
 })
 
+-- FPS Booster
+local FPSBoosterState = {
+    Enabled = false,
+    OriginalProperties = setmetatable({}, {__mode = "k"}),
+    OriginalQuality = nil,
+    DescendantConnection = nil,
+}
+
+local function FPSSetTracked(Object, Property, NewValue)
+    if not Object or not Object.Parent then
+        return
+    end
+
+    local Properties = FPSBoosterState.OriginalProperties[Object]
+    if not Properties then
+        Properties = {}
+        FPSBoosterState.OriginalProperties[Object] = Properties
+    end
+
+    if Properties[Property] == nil then
+        local Success, OriginalValue = pcall(function()
+            return Object[Property]
+        end)
+        if not Success then
+            return
+        end
+        Properties[Property] = OriginalValue
+    end
+
+    pcall(function()
+        Object[Property] = NewValue
+    end)
+end
+
+local function FPSIsPlayerCharacter(Object)
+    local Model = Object:IsA("Model") and Object or Object:FindFirstAncestorOfClass("Model")
+    return Model ~= nil and Players:GetPlayerFromCharacter(Model) ~= nil
+end
+
+local function FPSOptimizeObject(Object)
+    if not FPSBoosterState.Enabled or FPSIsPlayerCharacter(Object) then
+        return
+    end
+
+    if Object:IsA("BasePart") then
+        FPSSetTracked(Object, "Material", Enum.Material.Plastic)
+        FPSSetTracked(Object, "Reflectance", 0)
+        FPSSetTracked(Object, "CastShadow", false)
+
+        if Object:IsA("MeshPart") then
+            FPSSetTracked(Object, "RenderFidelity", Enum.RenderFidelity.Performance)
+        end
+    elseif Object:IsA("ParticleEmitter")
+        or Object:IsA("Trail")
+        or Object:IsA("Beam")
+        or Object:IsA("Smoke")
+        or Object:IsA("Fire")
+        or Object:IsA("Sparkles")
+        or Object:IsA("Highlight") then
+        FPSSetTracked(Object, "Enabled", false)
+    elseif Object:IsA("PointLight")
+        or Object:IsA("SpotLight")
+        or Object:IsA("SurfaceLight") then
+        FPSSetTracked(Object, "Shadows", false)
+    elseif Object:IsA("PostEffect") then
+        FPSSetTracked(Object, "Enabled", false)
+    end
+end
+
+local function EnableFPSBooster()
+    if FPSBoosterState.Enabled then
+        return
+    end
+
+    FPSBoosterState.Enabled = true
+
+    pcall(function()
+        FPSBoosterState.OriginalQuality = settings().Rendering.QualityLevel
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+
+    FPSSetTracked(Lighting, "GlobalShadows", false)
+
+    local Terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if Terrain then
+        FPSSetTracked(Terrain, "Decoration", false)
+    end
+
+    for _, Object in ipairs(Workspace:GetDescendants()) do
+        FPSOptimizeObject(Object)
+    end
+
+    -- Also optimize visual effects parented directly to Lighting.
+    for _, Object in ipairs(Lighting:GetDescendants()) do
+        FPSOptimizeObject(Object)
+    end
+
+    -- Handle effects and parts created after the toggle is enabled.
+    FPSBoosterState.DescendantConnection = Workspace.DescendantAdded:Connect(function(Object)
+        task.defer(function()
+            if FPSBoosterState.Enabled and Object.Parent then
+                FPSOptimizeObject(Object)
+            end
+        end)
+    end)
+end
+
+local function DisableFPSBooster()
+    if not FPSBoosterState.Enabled then
+        return
+    end
+
+    FPSBoosterState.Enabled = false
+
+    if FPSBoosterState.DescendantConnection then
+        FPSBoosterState.DescendantConnection:Disconnect()
+        FPSBoosterState.DescendantConnection = nil
+    end
+
+    -- Restore exactly the values that were present before the booster changed them.
+    for Object, Properties in pairs(FPSBoosterState.OriginalProperties) do
+        if Object and Object.Parent then
+            for Property, OriginalValue in pairs(Properties) do
+                pcall(function()
+                    Object[Property] = OriginalValue
+                end)
+            end
+        end
+    end
+    table.clear(FPSBoosterState.OriginalProperties)
+
+    if FPSBoosterState.OriginalQuality ~= nil then
+        pcall(function()
+            settings().Rendering.QualityLevel = FPSBoosterState.OriginalQuality
+        end)
+        FPSBoosterState.OriginalQuality = nil
+    end
+end
+
 OthersTab:CreateToggle({
     Name = "FPS Booster",
     CurrentValue = false,
     Flag = "FPSBooster",
     Callback = function(Value)
-        if Value then
-            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-
-            Lighting.GlobalShadows = false
-            Lighting.FogEnd = 9e9
-            Lighting.Brightness = 1
-
-            for _, v in ipairs(game:GetDescendants()) do
-                if v:IsA("ParticleEmitter")
-                or v:IsA("Trail")
-                or v:IsA("Smoke")
-                or v:IsA("Fire")
-                or v:IsA("Sparkles") then
-                    v.Enabled = false
-                end
+        local Success, ErrorMessage = pcall(function()
+            if Value then
+                EnableFPSBooster()
+            else
+                DisableFPSBooster()
             end
+        end)
 
+        if not Success then
+            warn("[MOUSED FPS Booster] " .. tostring(ErrorMessage))
+            if Value then
+                pcall(DisableFPSBooster)
+            end
             Rayfield:Notify({
                 Title = "FPS Booster",
-                Content = "Enabled.",
-                Duration = 3
+                Content = "A graphics setting could not be changed. Check the console for details.",
+                Duration = 4
             })
-        else
-            Lighting.GlobalShadows = OldGlobalShadows
-            Lighting.FogEnd = OldFogEnd
-            Lighting.Brightness = OldBrightness
-
-            for _, v in ipairs(game:GetDescendants()) do
-                if v:IsA("ParticleEmitter")
-                or v:IsA("Trail")
-                or v:IsA("Smoke")
-                or v:IsA("Fire")
-                or v:IsA("Sparkles") then
-                    v.Enabled = true
-                end
-            end
-
-            Rayfield:Notify({
-                Title = "FPS Booster",
-                Content = "Disabled.",
-                Duration = 3
-            })
+            return
         end
+
+        Rayfield:Notify({
+            Title = "FPS Booster",
+            Content = Value and "Enabled. Reduced visual effects and rendering detail." or "Disabled. Original visual settings restored.",
+            Duration = 3
+        })
     end,
 })
 
@@ -2578,103 +2798,158 @@ local function GetPlayerNames()
     return Names
 end
 
-do
-    local function ExtractSoundId(Tool)
-        local Sound = Tool:FindFirstChildWhichIsA("Sound", true)
-        if not Sound then
-            return nil
-        end
-        return Sound.SoundId:match("%d+")
+
+local RadioPlayerByOption = {}
+local SelectedRadioPlayer = nil
+
+local function RefreshRadioPlayerOptions()
+    local Options = {}
+    RadioPlayerByOption = {}
+
+    for _, Player in ipairs(Players:GetPlayers()) do
+        local Option = string.format("%s (@%s)", Player.DisplayName, Player.Name)
+        table.insert(Options, Option)
+        RadioPlayerByOption[Option] = Player
     end
 
-    local function GetBoomboxId(Player)
-        local Character = Player and Player.Character
-        if not Character then
-            return nil
-        end
+    return Options
+end
 
-        local Boombox = Character:FindFirstChild("Boombox")
-        if Boombox and Boombox:IsA("Tool") then
-            return ExtractSoundId(Boombox)
-        end
+local RadioPlayerDropdown = OthersTab:CreateDropdown({
+    Name = "Radio Player",
+    Options = RefreshRadioPlayerOptions(),
+    CurrentOption = {},
+    MultipleOptions = false,
+    Callback = function(Option)
+        SelectedRadioPlayer = type(Option) == "table" and Option[1] or Option
+    end,
+})
 
-        -- Some games name the tool differently - fall back to any equipped Tool
-        for _, Child in ipairs(Character:GetChildren()) do
-            if Child:IsA("Tool") then
-                local Id = ExtractSoundId(Child)
-                if Id then
-                    return Id
-                end
-            end
-        end
+local function UpdateRadioPlayerDropdown()
+    local Options = RefreshRadioPlayerOptions()
 
-        return nil
+    if SelectedRadioPlayer and not RadioPlayerByOption[SelectedRadioPlayer] then
+        SelectedRadioPlayer = nil
     end
 
-    local Target = ""
+    RadioPlayerDropdown:Refresh(Options, true)
+end
 
-    local function Matches(Player)
-        local Query = Target:lower()
-        if Query == "" or Query == "all" or Query == "everyone" then
-            return true
+Players.PlayerAdded:Connect(function()
+    task.defer(UpdateRadioPlayerDropdown)
+end)
+
+Players.PlayerRemoving:Connect(function()
+    task.defer(UpdateRadioPlayerDropdown)
+end)
+
+OthersTab:CreateButton({
+    Name = "Refresh Radio Players",
+    Callback = function()
+        UpdateRadioPlayerDropdown()
+        Rayfield:Notify({
+            Title = "Radio Song ID",
+            Content = "Player list refreshed. Select a player, then get their song ID.",
+            Duration = 3,
+        })
+    end,
+})
+
+OthersTab:CreateButton({
+    Name = "Copy/Print Selected Player's Song ID",
+    Callback = function()
+        local Player = RadioPlayerByOption[SelectedRadioPlayer]
+        if not Player or Player.Parent ~= Players then
+            Rayfield:Notify({
+                Title = "Radio Song ID",
+                Content = "Select a player from the Radio Player dropdown.",
+                Duration = 4,
+            })
+            return
         end
-        return Player.Name:lower():sub(1, #Query) == Query
-            or Player.DisplayName:lower():sub(1, #Query) == Query
-    end
 
-    OthersTab:CreateInput({
-        Name = "Boombox Target",
-        PlaceholderText = "blank = everyone, or a player name",
-        RemoveTextAfterFocusLost = false,
-        Callback = function(Text) 
-            Target = (Text or ""):match("^%s*(.-)%s*$")
-        end,
-    })
+        local RadioSounds = {}
+        local PlayingSounds = {}
+        local SeenIds = {}
+        local SeenRadioIds = {}
+        local Character = Player.Character
 
-    OthersTab:CreateButton({
-        Name = "Get Boombox ID",
-        Callback = function()
-            local Ids = {}
+        if Character then
+            for _, Object in ipairs(Character:GetDescendants()) do
+                if Object:IsA("Sound") and Object.IsPlaying then
+                    local SoundId = Object.SoundId:match("[?&]id=(%d+)")
+                        or Object.SoundId:match("rbxassetid://(%d+)")
+                        or Object.SoundId:match("^(%d+)$")
 
-            for _, Player in ipairs(Players:GetPlayers()) do
-                if Player ~= LocalPlayer and Matches(Player) then
-                    local Id = GetBoomboxId(Player)
-                    if Id then
-                        table.insert(Ids, Player.Name .. ": " .. Id)
+                    if SoundId then
+                        local Entry = {
+                            id = SoundId,
+                            name = Object:GetFullName(),
+                        }
+
+                        if not SeenIds[SoundId] then
+                            SeenIds[SoundId] = Entry
+                            table.insert(PlayingSounds, Entry)
+                        end
+
+                        local Current = Object
+                        while Current and Current ~= Character do
+                            if string.find(string.lower(Current.Name), "radio", 1, true) then
+                                if not SeenRadioIds[SoundId] then
+                                    SeenRadioIds[SoundId] = true
+                                    table.insert(RadioSounds, Entry)
+                                end
+                                break
+                            end
+                            Current = Current.Parent
+                        end
                     end
                 end
             end
+        end
 
-            if #Ids == 0 then
-                Rayfield:Notify({
-                    Title = "Get Boombox ID",
-                    Content = "No matching player has a boombox playing right now.",
-                    Duration = 4
-                })
-                return
-            end
-
-            local Result = table.concat(Ids, "\n")
-            local Copied = false
-
-            if typeof(setclipboard) == "function" then
-                Copied = pcall(setclipboard, Result)
-            elseif typeof(toclipboard) == "function" then
-                Copied = pcall(toclipboard, Result)
-            end
-
-            print("[MOUSED] Boombox IDs:\n" .. Result)
-
+        -- Prefer sounds belonging to a Radio; otherwise use all playing sounds.
+        local Results = #RadioSounds > 0 and RadioSounds or PlayingSounds
+        if #Results == 0 then
             Rayfield:Notify({
-                Title = "Get Boombox ID",
-                Content = Copied
-                    and ("Copied " .. #Ids .. " ID(s) to your clipboard.")
-                    or ("Found " .. #Ids .. " ID(s) - printed to console (no clipboard support).") ,
-                Duration = 5
+                Title = "Radio Song ID",
+                Content = "No currently playing sound with a readable ID was found on " .. Player.Name .. ".",
+                Duration = 4,
             })
-        end,
-    })
-end
+            return
+        end
+
+        local Ids = {}
+        for _, Result in ipairs(Results) do
+            table.insert(Ids, Result.id)
+            print(string.format("[Radio Song ID] %s (%s): %s", Player.Name, Result.name, Result.id))
+        end
+
+        local ResultText = table.concat(Ids, "\n")
+        local Copied = false
+
+        if typeof(setclipboard) == "function" then
+            Copied = pcall(setclipboard, ResultText)
+        elseif typeof(toclipboard) == "function" then
+            Copied = pcall(toclipboard, ResultText)
+        end
+
+        if Copied then
+            Rayfield:Notify({
+                Title = "Radio Song ID",
+                Content = #Ids == 1 and ("Copied " .. Player.Name .. "'s song ID: " .. Ids[1])
+                    or ("Copied " .. #Ids .. " IDs from " .. Player.Name .. "; see console."),
+                Duration = 4,
+            })
+        else
+            Rayfield:Notify({
+                Title = "Radio Song ID",
+                Content = "Printed " .. Player.Name .. "'s song ID(s) to the console; clipboard is unavailable.",
+                Duration = 4,
+            })
+        end
+    end,
+})
 
 local LastDeathCFrame = nil
 
@@ -3598,6 +3873,15 @@ VisualsTab:CreateToggle({
     end
 })
 
+
+VisualsTab:CreateToggle({
+    Name = "Rainbow ESP",
+    CurrentValue = false,
+    Flag = "RainbowESPToggle",
+    Callback = function(Value)
+        RainbowESP = Value
+    end,
+})
 
 VisualsTab:CreateColorPicker({
     Name = "ESP Color",
@@ -5572,7 +5856,7 @@ SettingsTab:CreateParagraph({
 
 SettingsTab:CreateParagraph({
     Title = "Version",
-    Content = "1.3.0"
+    Content = "1.2.9"
 })
 local function NotifyWelderCompatibility()
     local Missing = {}
@@ -5665,7 +5949,7 @@ NotifyExecutorCapabilities()
 NotifyWelderCompatibility()
 Rayfield:Notify({
     Title = "MOUSED hub",
-    Content = "Version 1.3.0 loaded successfully!",
+    Content = "Version 1.3.1 loaded successfully!",
     Duration = 3,
     Image = nil
 })
