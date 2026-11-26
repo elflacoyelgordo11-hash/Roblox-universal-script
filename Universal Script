@@ -4,6 +4,7 @@ local UserInputService = game:GetService("UserInputService")
 local ContextActionService = game:GetService("ContextActionService")
 local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
 local VirtualUser = game:GetService("VirtualUser")
@@ -13,6 +14,9 @@ local TeleportService = game:GetService("TeleportService")
 local Camera = workspace.CurrentCamera
 local TweenService = game:GetService("TweenService")
 local PathfindingService = game:GetService("PathfindingService")
+-- Shared state for later hub sections (keeps the chunk below Luau local limits).
+local HubState = {}
+
 -- Variables
 -- UI/Cursor
 local customCursor = nil
@@ -29,6 +33,15 @@ local TeamESPColor = Color3.fromRGB(0, 255, 0)
 local OpponentESPColor = Color3.fromRGB(255, 0, 0)
 local TeamESPObjects = {}
 local TeamESPUpdateConnection = nil
+-- Tracers
+local NormalTracersEnabled = false
+local TeamTracersEnabled = false
+local NormalTracerGui = nil
+local TeamTracerGui = nil
+local NormalTracerLines = {}
+local TeamTracerLines = {}
+local NormalTracerConnection = nil
+local TeamTracerConnection = nil
 -- Movement
 local CurrentSpeed = 16
 local CurrentJump = 50
@@ -85,6 +98,13 @@ local HipHeightEnabled = false
 local CurrentHipHeight = 0
 local OriginalHipHeight = {}
 local ExtraCleanups = {}
+local WallhopEnabled = false
+local WallhopJumpHeld = false
+local WallhopCooldown = 0.18
+local WallhopDistance = 3.5
+local WallhopLastJump = 0
+local WallhopConnections = {}
+local WallhopMobileConnections = {}
 -- Game stuff
 local bypassEnabled = false
 local AntiAFK = false
@@ -148,14 +168,205 @@ local BangAnimID = 148840371
 local FrontSitAnimID = HeadSitAnimID
 local RideAnimID = BackpackAnimID
 local AnimTrack = nil
+--Wallhop
+local function DisconnectWallhopMobile()
+    for _, Connection in ipairs(WallhopMobileConnections) do
+        Connection:Disconnect()
+    end
 
--- Feather Falling (converted from the FeatherFalling Infinite Yield plugin)
+    table.clear(WallhopMobileConnections)
+end
+
+local function BindWallhopMobileButton(Button)
+    if not Button or not Button:IsA("GuiButton") then
+        return
+    end
+
+    DisconnectWallhopMobile()
+
+    table.insert(WallhopMobileConnections,
+        Button.InputBegan:Connect(function(Input)
+            if Input.UserInputType == Enum.UserInputType.Touch then
+                WallhopJumpHeld = true
+            end
+        end)
+    )
+
+    table.insert(WallhopMobileConnections,
+        Button.InputEnded:Connect(function(Input)
+            if Input.UserInputType == Enum.UserInputType.Touch then
+                WallhopJumpHeld = false
+            end
+        end)
+    )
+end
+
+local function FindWallhopMobileButton()
+    local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not PlayerGui then return end
+
+    for _, Object in ipairs(PlayerGui:GetDescendants()) do
+        if Object.Name == "JumpButton"
+            and Object:IsA("GuiButton") then
+
+            BindWallhopMobileButton(Object)
+            return Object
+        end
+    end
+end
+
+local function GetWallhopCharacter()
+    local Character = LocalPlayer.Character
+    if not Character then return end
+
+    local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+    local RootPart = Character:FindFirstChild("HumanoidRootPart")
+
+    if not Humanoid or not RootPart then return end
+
+    return Character, Humanoid, RootPart
+end
+
+local function GetWallhopJumpPower(Humanoid)
+    if Humanoid.UseJumpPower then
+        return Humanoid.JumpPower
+    end
+
+    return math.sqrt(
+        2 * Workspace.Gravity * Humanoid.JumpHeight
+    )
+end
+
+local function DetectWall(Character, RootPart)
+    local Params = RaycastParams.new()
+    Params.FilterType = Enum.RaycastFilterType.Exclude
+    Params.FilterDescendantsInstances = {Character}
+
+    local Directions = {
+        Vector3.new(1, 0, 0),
+        Vector3.new(-1, 0, 0),
+        Vector3.new(0, 0, 1),
+        Vector3.new(0, 0, -1),
+        Vector3.new(1, 0, 1).Unit,
+        Vector3.new(-1, 0, 1).Unit,
+        Vector3.new(1, 0, -1).Unit,
+        Vector3.new(-1, 0, -1).Unit
+    }
+
+    for _, Direction in ipairs(Directions) do
+        local Result = Workspace:Raycast(
+            RootPart.Position,
+            Direction * WallhopDistance,
+            Params
+        )
+
+        if Result and math.abs(Result.Normal.Y) < 0.3 then
+            return Result
+        end
+    end
+end
+
+local function IsMobileInput()
+    return UserInputService and UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+end
+
+local function EnableWallhop()
+    DisconnectWallhopMobile()
+
+    local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+    FindWallhopMobileButton()
+    -- Detect the default jump button if Roblox creates it later.
+    WallhopConnections.MobileGui =
+        PlayerGui.DescendantAdded:Connect(function(Object)
+            if Object.Name == "JumpButton"
+                and Object:IsA("GuiButton") then
+
+                BindWallhopMobileButton(Object)
+            end
+        end)
+    -- Keyboard support.
+    WallhopConnections.InputBegan =
+        UserInputService.InputBegan:Connect(function(Input)
+            if UserInputService:GetFocusedTextBox() then
+                return
+            end
+
+            if Input.KeyCode == Enum.KeyCode.Space
+                or Input.KeyCode == Enum.KeyCode.ButtonA then
+
+                WallhopJumpHeld = true
+            end
+        end)
+
+    WallhopConnections.InputEnded =
+        UserInputService.InputEnded:Connect(function(Input)
+            if Input.KeyCode == Enum.KeyCode.Space
+                or Input.KeyCode == Enum.KeyCode.ButtonA then
+
+                WallhopJumpHeld = false
+            end
+        end)
+
+    -- Mobile fallback: Roblox's default jump request.
+    WallhopConnections.JumpRequest =
+        UserInputService.JumpRequest:Connect(function()
+            if IsMobileInput() and #WallhopMobileConnections == 0 then
+                WallhopJumpHeld = true
+            end
+        end)
+
+    WallhopConnections.Heartbeat =
+        RunService.Heartbeat:Connect(function()
+            if not WallhopEnabled or not WallhopJumpHeld then
+                return
+            end
+
+            if os.clock() - WallhopLastJump < WallhopCooldown then
+                return
+            end
+
+            local Character, Humanoid, RootPart =
+                GetWallhopCharacter()
+
+            if not Character or Humanoid.Health <= 0 then
+                return
+            end
+
+            local Wall = DetectWall(Character, RootPart)
+            if not Wall then return end
+
+            WallhopLastJump = os.clock()
+
+            local Velocity = RootPart.AssemblyLinearVelocity
+            local JumpPower = GetWallhopJumpPower(Humanoid)
+
+            RootPart.AssemblyLinearVelocity = Vector3.new(
+                Velocity.X + Wall.Normal.X * 2,
+                JumpPower,
+                Velocity.Z + Wall.Normal.Z * 2
+            )
+        end)
+end
+
+local function DisableWallhop()
+    WallhopJumpHeld = false
+
+    for _, Connection in pairs(WallhopConnections) do
+        if Connection then
+            Connection:Disconnect()
+        end
+    end
+
+    table.clear(WallhopConnections)
+    DisconnectWallhopMobile()
+end
+-- Feather Falling
 local Feather = {
     Connection = nil,
     Gravity = 20,   -- gravity used while feather falling
     FallSpeed = 1,  -- start slowing down once falling faster than this (studs/s)
 }
-
 -- The gravity to go back to when you're not falling (respects the Gravity toggle below)
 function Feather.Normal()
     return GravityEnabled and CurrentGravity or DefaultGravity
@@ -190,10 +401,6 @@ function Feather.Stop()
     Feather.Connection:Disconnect()
     Feather.Connection = nil
     Workspace.Gravity = Feather.Normal()
-end
-
-local function IsMobileInput()
-    return UserInputService and UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 end
 
 -- The Welder offsets are authored relative to the torso, not HumanoidRootPart.
@@ -785,6 +992,185 @@ for _, Player in ipairs(Players:GetPlayers()) do
     SetupESPPlayer(Player)
 end
 
+-- Tracer Functions
+local function GetTracerGui(Name)
+    local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local Gui = Instance.new("ScreenGui")
+    Gui.Name = Name
+    Gui.IgnoreGuiInset = true
+    Gui.ResetOnSpawn = false
+    Gui.DisplayOrder = 19
+    Gui.Parent = PlayerGui or game:GetService("CoreGui")
+    return Gui
+end
+
+local function GetTracerLine(Gui, LineTable, Player)
+    local Line = LineTable[Player]
+    if Line and Line.Parent then return Line end
+
+    Line = Instance.new("Frame")
+    Line.Name = "Tracer_" .. Player.UserId
+    Line.AnchorPoint = Vector2.new(0.5, 0.5)
+    Line.BorderSizePixel = 0
+    Line.BackgroundColor3 = Color3.new(1, 1, 1)
+    Line.BackgroundTransparency = 0
+    Line.Size = UDim2.fromOffset(2, 0)
+    Line.Visible = false
+    Line.Parent = Gui
+    LineTable[Player] = Line
+    return Line
+end
+
+local function GetTracerEdgePoint(StartPoint, ProjectedPoint, Viewport)
+    -- Extend the line toward the target, but stop at the screen edge.
+    local Delta = ProjectedPoint - StartPoint
+    if Delta.Magnitude < 0.001 then
+        return ProjectedPoint
+    end
+
+    local Margin = 6
+    local MinX, MaxX = Margin, Viewport.X - Margin
+    local MinY, MaxY = Margin, Viewport.Y - Margin
+    local T = math.huge
+
+    if Delta.X > 0 then
+        T = math.min(T, (MaxX - StartPoint.X) / Delta.X)
+    elseif Delta.X < 0 then
+        T = math.min(T, (MinX - StartPoint.X) / Delta.X)
+    end
+
+    if Delta.Y > 0 then
+        T = math.min(T, (MaxY - StartPoint.Y) / Delta.Y)
+    elseif Delta.Y < 0 then
+        T = math.min(T, (MinY - StartPoint.Y) / Delta.Y)
+    end
+
+    if T == math.huge then
+        return StartPoint
+    end
+
+    T = math.clamp(T, 0, 1)
+    return StartPoint + Delta * T
+end
+
+local function UpdateTracerSet(Gui, LineTable, Enabled, GetColor)
+    Camera = workspace.CurrentCamera or Camera
+    if not Enabled or not Gui or not Camera then
+        for _, Line in pairs(LineTable) do Line.Visible = false end
+        return
+    end
+
+    local Viewport = Camera.ViewportSize
+    local StartPoint = Vector2.new(Viewport.X * 0.5, Viewport.Y - 2)
+
+    for Player, Line in pairs(LineTable) do
+        local Character = Player.Character
+        local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+        local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+        if not Player.Parent or not Root or (Humanoid and Humanoid.Health <= 0) then
+            Line.Visible = false
+        else
+            local Point = Camera:WorldToViewportPoint(Root.Position)
+            local ProjectedPoint = Vector2.new(Point.X, Point.Y)
+
+            -- WorldToViewportPoint projects points behind the camera with reversed
+            -- screen direction. Flip that direction so the edge indicator points
+            -- toward the target's actual world position.
+            if Point.Z <= 0 then
+                ProjectedPoint = Vector2.new(
+                    Viewport.X - ProjectedPoint.X,
+                    Viewport.Y - ProjectedPoint.Y
+                )
+            end
+
+            local OnScreen = Point.Z > 0
+                and ProjectedPoint.X >= 0 and ProjectedPoint.X <= Viewport.X
+                and ProjectedPoint.Y >= 0 and ProjectedPoint.Y <= Viewport.Y
+
+            local EndPoint
+            if OnScreen then
+                EndPoint = ProjectedPoint
+            else
+                EndPoint = GetTracerEdgePoint(StartPoint, ProjectedPoint, Viewport)
+            end
+
+            local Delta = EndPoint - StartPoint
+            if Delta.Magnitude < 1 then
+                Line.Visible = false
+            else
+                Line.Position = UDim2.fromOffset(
+                    (StartPoint.X + EndPoint.X) * 0.5,
+                    (StartPoint.Y + EndPoint.Y) * 0.5
+                )
+                Line.Size = UDim2.fromOffset(2, Delta.Magnitude)
+                Line.Rotation = math.deg(math.atan2(Delta.Y, Delta.X)) - 90
+                Line.BackgroundColor3 = GetColor(Player)
+                Line.Visible = true
+            end
+        end
+    end
+end
+
+local function SetupTracerPlayer(Player)
+    if Player == LocalPlayer then return end
+    if NormalTracerGui then GetTracerLine(NormalTracerGui, NormalTracerLines, Player) end
+    if TeamTracerGui then GetTracerLine(TeamTracerGui, TeamTracerLines, Player) end
+end
+
+local function EnableNormalTracers()
+    NormalTracersEnabled = true
+    if not NormalTracerGui then NormalTracerGui = GetTracerGui("MOUSED_NormalTracers") end
+    for _, Player in ipairs(Players:GetPlayers()) do SetupTracerPlayer(Player) end
+    if not NormalTracerConnection then
+        NormalTracerConnection = RunService.RenderStepped:Connect(function()
+            UpdateTracerSet(NormalTracerGui, NormalTracerLines, NormalTracersEnabled, function()
+                return ESPColor
+            end)
+        end)
+    end
+end
+
+local function DisableNormalTracers()
+    NormalTracersEnabled = false
+    if NormalTracerConnection then NormalTracerConnection:Disconnect(); NormalTracerConnection = nil end
+    for _, Line in pairs(NormalTracerLines) do Line:Destroy() end
+    table.clear(NormalTracerLines)
+    if NormalTracerGui then NormalTracerGui:Destroy(); NormalTracerGui = nil end
+end
+
+local function EnableTeamTracers()
+    TeamTracersEnabled = true
+    if not TeamTracerGui then TeamTracerGui = GetTracerGui("MOUSED_TeamTracers") end
+    for _, Player in ipairs(Players:GetPlayers()) do SetupTracerPlayer(Player) end
+    if not TeamTracerConnection then
+        TeamTracerConnection = RunService.RenderStepped:Connect(function()
+            UpdateTracerSet(TeamTracerGui, TeamTracerLines, TeamTracersEnabled, function(Player)
+                return (LocalPlayer.Team and Player.Team == LocalPlayer.Team) and TeamESPColor or OpponentESPColor
+            end)
+        end)
+    end
+end
+
+local function DisableTeamTracers()
+    TeamTracersEnabled = false
+    if TeamTracerConnection then TeamTracerConnection:Disconnect(); TeamTracerConnection = nil end
+    for _, Line in pairs(TeamTracerLines) do Line:Destroy() end
+    table.clear(TeamTracerLines)
+    if TeamTracerGui then TeamTracerGui:Destroy(); TeamTracerGui = nil end
+end
+
+Players.PlayerAdded:Connect(SetupTracerPlayer)
+Players.PlayerRemoving:Connect(function(Player)
+    local NormalLine = NormalTracerLines[Player]
+    if NormalLine then NormalLine:Destroy(); NormalTracerLines[Player] = nil end
+    local TeamLine = TeamTracerLines[Player]
+    if TeamLine then TeamLine:Destroy(); TeamTracerLines[Player] = nil end
+end)
+for _, Player in ipairs(Players:GetPlayers()) do SetupTracerPlayer(Player) end
+
+table.insert(ExtraCleanups, DisableNormalTracers)
+table.insert(ExtraCleanups, DisableTeamTracers)
+
 -- Scroll Zoom
 local ScrollZoomEnabled = false
 local ScrollZoomOriginalFOV = nil
@@ -861,7 +1247,6 @@ local function EnableScrollZoom()
 end
 
 table.insert(ExtraCleanups, DisableScrollZoom)
-
 -- Setting up the UI
 local Window = Rayfield:CreateWindow({
     Name = "MOUSED universal hub",
@@ -1159,7 +1544,6 @@ do
                 })
                 return
             end
-
             -- Explicitly restore the saved position in case Play() alone resets it
             if PausedAt then
                 Music.TimePosition = PausedAt
@@ -1235,7 +1619,6 @@ do
         for _, Rule in ipairs(Rules) do
             Result = string.gsub(Result, Rule[1], Rule[2])
         end
-
         -- Random stutter: "hello" -> "h-hello"
         local Chars = {}
         for i = 1, #Result do
@@ -1356,7 +1739,6 @@ do
             table.remove(Uwu.Ignore, 1)
             return
         end
-
         -- Don't touch empty messages or chat commands like /e dance
         if not Uwu.Auto or not Text:match("%S") or Text:sub(1, 1) == "/" then
             return
@@ -1444,7 +1826,6 @@ do
         Uwu.SetAuto(false)
     end)
 end
-
 -- 90s Bully Chat (fan-made, same idea as Uwuify above)
 FunTab:CreateSection("90s Bully Chat")
 
@@ -1454,7 +1835,6 @@ do
     local Rng = Random.new()
     local AutoToggle
     local Bully = { Auto = false, Connection = nil, Ignore = {} }
-
     -- Word swaps, in order
     local Rules = {
         { "you", "ya" }, { "You", "Ya" },
@@ -1484,7 +1864,6 @@ do
         for _, Rule in ipairs(Rules) do
             Result = string.gsub(Result, Rule[1], Rule[2])
         end
-
         -- Random schoolyard shouting: some words get YELLED
         Result = Result:gsub("%a+", function(Word)
             if Rng:NextNumber() > 0.85 then
@@ -1498,7 +1877,6 @@ do
         end
 
         local Suffix = Suffixes[Rng:NextInteger(1, #Suffixes)]
-
         -- Keep the final message inside Roblox's 200 character chat limit
         local MaxBody = 200 - (utf8.len(Suffix) or #Suffix)
         local BodyLength = utf8.len(Result) or #Result
@@ -1508,7 +1886,6 @@ do
 
         return Result .. Suffix
     end
-
     -- Received chat text can come back rich-text escaped
     function Bully.Unescape(Text)
         Text = string.gsub(Text, "&lt;", "<")
@@ -1539,7 +1916,6 @@ do
 
         return nil
     end
-
     -- Shows why something failed instead of failing silently
     function Bully.Fail(Reason)
         warn("[MOUSED] 90s Bully: " .. tostring(Reason))
@@ -1549,7 +1925,6 @@ do
             Duration = 6
         })
     end
-
     -- Returns true, or false plus the reason it failed
     function Bully.Send(Message)
         -- Remember messages we sent ourselves so auto mode doesn't bully-ify them again
@@ -1570,7 +1945,6 @@ do
             end
             Reason = "SendAsync error: " .. tostring(Err)
         end
-
         -- Legacy chat fallback
         local Events = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
         local SayMessage = Events and Events:FindFirstChild("SayMessageRequest")
@@ -1589,7 +1963,6 @@ do
         end
         return false, Reason
     end
-
     -- Transforms and sends, reporting any failure
     function Bully.SendTransformed(Text)
         local Built, Message = pcall(Bully.Transform, Text)
@@ -1614,7 +1987,6 @@ do
             table.remove(Bully.Ignore, 1)
             return
         end
-
         -- Don't touch empty messages or chat commands like /e dance
         if not Bully.Auto or not Text:match("%S") or Text:sub(1, 1) == "/" then
             return
@@ -1757,8 +2129,6 @@ do
         Running = false
     end)
 end
-
-
 --Others
 OthersTab:CreateButton({
     Name = "Join Smallest Server",
@@ -2612,32 +2982,40 @@ OthersTab:CreateToggle({
 })
 
 -- FPS Booster
-local FPSBoosterState = {
+-- Saves exact original values and restores them when disabled.
+HubState.FPSBoosterState = {
     Enabled = false,
-    OriginalProperties = setmetatable({}, {__mode = "k"}),
+    OriginalProperties = {}, -- Strong keys: keep tracked instances alive until restoration.
     OriginalQuality = nil,
-    DescendantConnection = nil,
+    HasOriginalQuality = false,
+    Connections = {},
+    ScanToken = 0,
 }
 
-local function FPSSetTracked(Object, Property, NewValue)
-    if not Object or not Object.Parent then
+local FPS_NIL_VALUE = {}
+
+HubState.FPSSetTracked = function(Object, Property, NewValue)
+    local State = HubState.FPSBoosterState
+    if not Object then
         return
     end
 
-    local Properties = FPSBoosterState.OriginalProperties[Object]
+    local Properties = State.OriginalProperties[Object]
     if not Properties then
         Properties = {}
-        FPSBoosterState.OriginalProperties[Object] = Properties
+        State.OriginalProperties[Object] = Properties
     end
 
-    if Properties[Property] == nil then
-        local Success, OriginalValue = pcall(function()
+    -- Use rawget so a saved nil value is distinguishable from an unsaved property.
+    if rawget(Properties, Property) == nil then
+        local ReadSuccess, OriginalValue = pcall(function()
             return Object[Property]
         end)
-        if not Success then
+        if not ReadSuccess then
             return
         end
-        Properties[Property] = OriginalValue
+
+        Properties[Property] = OriginalValue == nil and FPS_NIL_VALUE or OriginalValue
     end
 
     pcall(function()
@@ -2645,23 +3023,39 @@ local function FPSSetTracked(Object, Property, NewValue)
     end)
 end
 
-local function FPSIsPlayerCharacter(Object)
-    local Model = Object:IsA("Model") and Object or Object:FindFirstAncestorOfClass("Model")
+HubState.FPSIsPlayerCharacter = function(Object)
+    if not Object then
+        return false
+    end
+
+    local Model
+    if Object:IsA("Model") then
+        Model = Object
+    else
+        Model = Object:FindFirstAncestorOfClass("Model")
+    end
+
     return Model ~= nil and Players:GetPlayerFromCharacter(Model) ~= nil
 end
 
-local function FPSOptimizeObject(Object)
-    if not FPSBoosterState.Enabled or FPSIsPlayerCharacter(Object) then
+HubState.FPSOptimizeObject = function(Object)
+    local State = HubState.FPSBoosterState
+    if not State.Enabled or not Object then
+        return
+    end
+
+    -- Never alter player characters or their accessories/tools.
+    if HubState.FPSIsPlayerCharacter(Object) then
         return
     end
 
     if Object:IsA("BasePart") then
-        FPSSetTracked(Object, "Material", Enum.Material.Plastic)
-        FPSSetTracked(Object, "Reflectance", 0)
-        FPSSetTracked(Object, "CastShadow", false)
+        HubState.FPSSetTracked(Object, "Material", Enum.Material.Plastic)
+        HubState.FPSSetTracked(Object, "Reflectance", 0)
+        HubState.FPSSetTracked(Object, "CastShadow", false)
 
         if Object:IsA("MeshPart") then
-            FPSSetTracked(Object, "RenderFidelity", Enum.RenderFidelity.Performance)
+            HubState.FPSSetTracked(Object, "RenderFidelity", Enum.RenderFidelity.Performance)
         end
     elseif Object:IsA("ParticleEmitter")
         or Object:IsA("Trail")
@@ -2670,85 +3064,137 @@ local function FPSOptimizeObject(Object)
         or Object:IsA("Fire")
         or Object:IsA("Sparkles")
         or Object:IsA("Highlight") then
-        FPSSetTracked(Object, "Enabled", false)
+        HubState.FPSSetTracked(Object, "Enabled", false)
     elseif Object:IsA("PointLight")
         or Object:IsA("SpotLight")
         or Object:IsA("SurfaceLight") then
-        FPSSetTracked(Object, "Shadows", false)
+        HubState.FPSSetTracked(Object, "Shadows", false)
     elseif Object:IsA("PostEffect") then
-        FPSSetTracked(Object, "Enabled", false)
+        HubState.FPSSetTracked(Object, "Enabled", false)
     end
 end
 
-local function EnableFPSBooster()
-    if FPSBoosterState.Enabled then
-        return
-    end
-
-    FPSBoosterState.Enabled = true
-
-    pcall(function()
-        FPSBoosterState.OriginalQuality = settings().Rendering.QualityLevel
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-    end)
-
-    FPSSetTracked(Lighting, "GlobalShadows", false)
-
-    local Terrain = Workspace:FindFirstChildOfClass("Terrain")
-    if Terrain then
-        FPSSetTracked(Terrain, "Decoration", false)
-    end
-
-    for _, Object in ipairs(Workspace:GetDescendants()) do
-        FPSOptimizeObject(Object)
-    end
-
-    -- Also optimize visual effects parented directly to Lighting.
-    for _, Object in ipairs(Lighting:GetDescendants()) do
-        FPSOptimizeObject(Object)
-    end
-
-    -- Handle effects and parts created after the toggle is enabled.
-    FPSBoosterState.DescendantConnection = Workspace.DescendantAdded:Connect(function(Object)
+HubState.FPSConnectContainer = function(Container)
+    local Connection = Container.DescendantAdded:Connect(function(Object)
         task.defer(function()
-            if FPSBoosterState.Enabled and Object.Parent then
-                FPSOptimizeObject(Object)
+            if HubState.FPSBoosterState.Enabled and Object and Object.Parent then
+                HubState.FPSOptimizeObject(Object)
             end
         end)
     end)
+
+    table.insert(HubState.FPSBoosterState.Connections, Connection)
 end
 
-local function DisableFPSBooster()
-    if not FPSBoosterState.Enabled then
+HubState.EnableFPSBooster = function()
+    local State = HubState.FPSBoosterState
+    if State.Enabled then
         return
     end
 
-    FPSBoosterState.Enabled = false
+    State.Enabled = true
 
-    if FPSBoosterState.DescendantConnection then
-        FPSBoosterState.DescendantConnection:Disconnect()
-        FPSBoosterState.DescendantConnection = nil
+    -- Capture the quality level only if the read succeeds.
+    local QualityRead, QualityValue = pcall(function()
+        return settings().Rendering.QualityLevel
+    end)
+    if QualityRead then
+        State.OriginalQuality = QualityValue
+        State.HasOriginalQuality = true
+        pcall(function()
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        end)
     end
 
-    -- Restore exactly the values that were present before the booster changed them.
-    for Object, Properties in pairs(FPSBoosterState.OriginalProperties) do
-        if Object and Object.Parent then
-            for Property, OriginalValue in pairs(Properties) do
+    HubState.FPSSetTracked(Lighting, "GlobalShadows", false)
+
+    local Terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if Terrain then
+        HubState.FPSSetTracked(Terrain, "Decoration", false)
+        HubState.FPSSetTracked(Terrain, "WaterWaveSize", 0)
+        HubState.FPSSetTracked(Terrain, "WaterWaveSpeed", 0)
+        HubState.FPSSetTracked(Terrain, "WaterReflectance", 0)
+    end
+
+    HubState.FPSConnectContainer(Workspace)
+    HubState.FPSConnectContainer(Lighting)
+
+    State.ScanToken = State.ScanToken + 1
+    local ThisScan = State.ScanToken
+
+    task.spawn(function()
+        local Containers = {Workspace, Lighting}
+        local BatchSize = 100
+
+        for _, Container in ipairs(Containers) do
+            local Descendants = Container:GetDescendants()
+
+            for Index, Object in ipairs(Descendants) do
+                if not State.Enabled or State.ScanToken ~= ThisScan then
+                    return
+                end
+
+                HubState.FPSOptimizeObject(Object)
+
+                if Index % BatchSize == 0 then
+                    task.wait()
+                end
+            end
+        end
+    end)
+end
+
+HubState.DisableFPSBooster = function()
+    local State = HubState.FPSBoosterState
+    if not State.Enabled
+        and next(State.OriginalProperties) == nil
+        and #State.Connections == 0
+        and not State.HasOriginalQuality then
+        return
+    end
+
+    -- Disable first so queued DescendantAdded callbacks cannot make new changes.
+    State.Enabled = false
+    State.ScanToken = State.ScanToken + 1
+
+    for _, Connection in ipairs(State.Connections) do
+        pcall(function()
+            Connection:Disconnect()
+        end)
+    end
+    table.clear(State.Connections)
+
+    -- Restore each property independently so one unsupported property cannot
+    -- prevent the remaining saved values from being restored.
+    for Object, Properties in pairs(State.OriginalProperties) do
+        if Object then
+            for Property, SavedValue in pairs(Properties) do
+                local RestoreValue
+                if SavedValue ~= FPS_NIL_VALUE then
+                    RestoreValue = SavedValue
+                end
                 pcall(function()
-                    Object[Property] = OriginalValue
+                    Object[Property] = RestoreValue
                 end)
             end
         end
     end
-    table.clear(FPSBoosterState.OriginalProperties)
+    table.clear(State.OriginalProperties)
 
-    if FPSBoosterState.OriginalQuality ~= nil then
+    if State.HasOriginalQuality then
+        local OriginalQuality = State.OriginalQuality
         pcall(function()
-            settings().Rendering.QualityLevel = FPSBoosterState.OriginalQuality
+            settings().Rendering.QualityLevel = OriginalQuality
         end)
-        FPSBoosterState.OriginalQuality = nil
     end
+
+    State.OriginalQuality = nil
+    State.HasOriginalQuality = false
 end
+
+-- Ensure the booster is disabled and all modified graphics settings are restored
+-- when the user destroys the hub UI.
+table.insert(ExtraCleanups, HubState.DisableFPSBooster)
 
 OthersTab:CreateToggle({
     Name = "FPS Booster",
@@ -2757,20 +3203,18 @@ OthersTab:CreateToggle({
     Callback = function(Value)
         local Success, ErrorMessage = pcall(function()
             if Value then
-                EnableFPSBooster()
+                HubState.EnableFPSBooster()
             else
-                DisableFPSBooster()
+                HubState.DisableFPSBooster()
             end
         end)
 
         if not Success then
             warn("[MOUSED FPS Booster] " .. tostring(ErrorMessage))
-            if Value then
-                pcall(DisableFPSBooster)
-            end
+            pcall(HubState.DisableFPSBooster)
             Rayfield:Notify({
                 Title = "FPS Booster",
-                Content = "A graphics setting could not be changed. Check the console for details.",
+                Content = "Could not apply every graphics optimization. Original settings were restored where possible.",
                 Duration = 4
             })
             return
@@ -2778,13 +3222,13 @@ OthersTab:CreateToggle({
 
         Rayfield:Notify({
             Title = "FPS Booster",
-            Content = Value and "Enabled. Reduced visual effects and rendering detail." or "Disabled. Original visual settings restored.",
+            Content = Value and "Enabled. Reduced local graphics effects and shadows." or "Disabled. Previous graphics settings restored.",
             Duration = 3
         })
     end,
 })
 
-local function GetPlayerNames()
+HubState.GetPlayerNames = function()
     local Names = {}
 
     for _, Player in ipairs(Players:GetPlayers()) do
@@ -2799,54 +3243,54 @@ local function GetPlayerNames()
 end
 
 
-local RadioPlayerByOption = {}
-local SelectedRadioPlayer = nil
+HubState.RadioPlayerByOption = {}
+HubState.SelectedRadioPlayer = nil
 
-local function RefreshRadioPlayerOptions()
+HubState.RefreshRadioPlayerOptions = function()
     local Options = {}
-    RadioPlayerByOption = {}
+    HubState.RadioPlayerByOption = {}
 
     for _, Player in ipairs(Players:GetPlayers()) do
         local Option = string.format("%s (@%s)", Player.DisplayName, Player.Name)
         table.insert(Options, Option)
-        RadioPlayerByOption[Option] = Player
+        HubState.RadioPlayerByOption[Option] = Player
     end
 
     return Options
 end
 
-local RadioPlayerDropdown = OthersTab:CreateDropdown({
+HubState.RadioPlayerDropdown = OthersTab:CreateDropdown({
     Name = "Radio Player",
-    Options = RefreshRadioPlayerOptions(),
+    Options = HubState.RefreshRadioPlayerOptions(),
     CurrentOption = {},
     MultipleOptions = false,
     Callback = function(Option)
-        SelectedRadioPlayer = type(Option) == "table" and Option[1] or Option
+        HubState.SelectedRadioPlayer = type(Option) == "table" and Option[1] or Option
     end,
 })
 
-local function UpdateRadioPlayerDropdown()
-    local Options = RefreshRadioPlayerOptions()
+HubState.UpdateRadioPlayerDropdown = function()
+    local Options = HubState.RefreshRadioPlayerOptions()
 
-    if SelectedRadioPlayer and not RadioPlayerByOption[SelectedRadioPlayer] then
-        SelectedRadioPlayer = nil
+    if HubState.SelectedRadioPlayer and not HubState.RadioPlayerByOption[HubState.SelectedRadioPlayer] then
+        HubState.SelectedRadioPlayer = nil
     end
 
-    RadioPlayerDropdown:Refresh(Options, true)
+    HubState.RadioPlayerDropdown:Refresh(Options, true)
 end
 
 Players.PlayerAdded:Connect(function()
-    task.defer(UpdateRadioPlayerDropdown)
+    task.defer(HubState.UpdateRadioPlayerDropdown)
 end)
 
 Players.PlayerRemoving:Connect(function()
-    task.defer(UpdateRadioPlayerDropdown)
+    task.defer(HubState.UpdateRadioPlayerDropdown)
 end)
 
 OthersTab:CreateButton({
     Name = "Refresh Radio Players",
     Callback = function()
-        UpdateRadioPlayerDropdown()
+        HubState.UpdateRadioPlayerDropdown()
         Rayfield:Notify({
             Title = "Radio Song ID",
             Content = "Player list refreshed. Select a player, then get their song ID.",
@@ -2858,7 +3302,7 @@ OthersTab:CreateButton({
 OthersTab:CreateButton({
     Name = "Copy/Print Selected Player's Song ID",
     Callback = function()
-        local Player = RadioPlayerByOption[SelectedRadioPlayer]
+        local Player = HubState.RadioPlayerByOption[HubState.SelectedRadioPlayer]
         if not Player or Player.Parent ~= Players then
             Rayfield:Notify({
                 Title = "Radio Song ID",
@@ -2951,9 +3395,9 @@ OthersTab:CreateButton({
     end,
 })
 
-local LastDeathCFrame = nil
+HubState.LastDeathCFrame = nil
 
-local function TrackDeathPosition(Character)
+HubState.TrackDeathPosition = function(Character)
     local Humanoid = Character:WaitForChild("Humanoid", 10)
 
     if not Humanoid then
@@ -2964,21 +3408,21 @@ local function TrackDeathPosition(Character)
         local Root = Character:FindFirstChild("HumanoidRootPart")
 
         if Root then
-            LastDeathCFrame = Root.CFrame
+            HubState.LastDeathCFrame = Root.CFrame
         end
     end)
 end
 
 if LocalPlayer.Character then
-    task.spawn(TrackDeathPosition, LocalPlayer.Character)
+    task.spawn(HubState.TrackDeathPosition, LocalPlayer.Character)
 end
 
-LocalPlayer.CharacterAdded:Connect(TrackDeathPosition)
+LocalPlayer.CharacterAdded:Connect(HubState.TrackDeathPosition)
 
 OthersTab:CreateButton({
     Name = "Teleport to Last Death",
     Callback = function()
-        if not LastDeathCFrame then
+        if not HubState.LastDeathCFrame then
             Rayfield:Notify({
                 Title = "Last Death",
                 Content = "No death location has been recorded yet.",
@@ -2999,14 +3443,14 @@ OthersTab:CreateButton({
             return
         end
 
-        Root.CFrame = LastDeathCFrame + Vector3.new(0, 3, 0)
+        Root.CFrame = HubState.LastDeathCFrame + Vector3.new(0, 3, 0)
     end
 })
 
 OthersTab:CreateButton({
     Name = "Tween to Last Death",
     Callback = function()
-        if not LastDeathCFrame then
+        if not HubState.LastDeathCFrame then
             Rayfield:Notify({
                 Title = "Last Death",
                 Content = "No death location has been recorded yet.",
@@ -3027,7 +3471,7 @@ OthersTab:CreateButton({
             return
         end
 
-        local TargetCFrame = LastDeathCFrame + Vector3.new(0, 3, 0)
+        local TargetCFrame = HubState.LastDeathCFrame + Vector3.new(0, 3, 0)
         local Distance = (Root.Position - TargetCFrame.Position).Magnitude
         local Duration = math.clamp(Distance / 75, 0.2, 1.2)
 
@@ -3043,7 +3487,7 @@ OthersTab:CreateButton({
 
 PlayerDropdown = OthersTab:CreateDropdown({
     Name = "Select Player",
-    Options = GetPlayerNames(),
+    Options = HubState.GetPlayerNames(),
     CurrentOption = {},
     MultipleOptions = false,
     Flag = "SelectedPlayer",
@@ -3442,7 +3886,7 @@ OthersTab:CreateToggle({
 })
 
 
-local function StopSpectating()
+HubState.StopSpectating = function()
     if not SpectatingPlayer then
         return
     end
@@ -3457,7 +3901,7 @@ local function StopSpectating()
     OriginalCameraType = nil
 end
 
-local function StartSpectating()
+HubState.StartSpectating = function()
     if not SelectedPlayer then
         Rayfield:Notify({
             Title = "Spectate",
@@ -3496,7 +3940,7 @@ RunService.RenderStepped:Connect(function()
     end
 
     if not SpectatingPlayer.Parent then
-        StopSpectating()
+        HubState.StopSpectating()
         return
     end
 
@@ -3506,7 +3950,7 @@ RunService.RenderStepped:Connect(function()
     if Humanoid then
         Camera.CameraSubject = Humanoid
     else
-        StopSpectating()
+        HubState.StopSpectating()
     end
 end)
 
@@ -3516,16 +3960,16 @@ OthersTab:CreateToggle({
     Flag = "SpectatePlayer",
     Callback = function(Value)
         if Value then
-            StartSpectating()
+            HubState.StartSpectating()
         else
-            StopSpectating()
+            HubState.StopSpectating()
         end
     end
 })
 
-local function UpdatePlayerList()
+HubState.UpdatePlayerList = function()
     if PlayerDropdown then
-        PlayerDropdown:Refresh(GetPlayerNames())
+        PlayerDropdown:Refresh(HubState.GetPlayerNames())
     end
     -- Clear selection if the selected player left
     if SelectedPlayer and not Players:FindFirstChild(SelectedPlayer) then
@@ -3535,12 +3979,12 @@ end
 
 Players.PlayerAdded:Connect(function()
     task.wait(0.1)
-    UpdatePlayerList()
+    HubState.UpdatePlayerList()
 end)
 
 Players.PlayerRemoving:Connect(function()
     task.wait(0.1)
-    UpdatePlayerList()
+    HubState.UpdatePlayerList()
 end)
 
 OthersTab:CreateButton({
@@ -3624,7 +4068,7 @@ OthersTab:CreateButton({
     end,
 })
 -- Walk To Player
-local function StopFollowPath()
+HubState.StopFollowPath = function()
     if FollowPathBlockedConnection then
         FollowPathBlockedConnection:Disconnect()
         FollowPathBlockedConnection = nil
@@ -3637,7 +4081,7 @@ local function StopFollowPath()
     FollowLastJump = 0
 end
 
-local function CreateFollowPath(StartPosition, TargetPosition)
+HubState.CreateFollowPath = function(StartPosition, TargetPosition)
     local Path = PathfindingService:CreatePath({
         AgentRadius = 2,
         AgentHeight = 5,
@@ -3657,7 +4101,7 @@ local function CreateFollowPath(StartPosition, TargetPosition)
     return nil
 end
 
-local function CalculateFollowPath()
+HubState.CalculateFollowPath = function()
     local Character = LocalPlayer.Character
     local Target = SelectedPlayer and Players:FindFirstChild(SelectedPlayer)
 
@@ -3670,7 +4114,7 @@ local function CalculateFollowPath()
         return false
     end
 
-    local Path = CreateFollowPath(
+    local Path = HubState.CreateFollowPath(
         Root.Position,
         TargetRoot.Position
     )
@@ -3711,7 +4155,7 @@ OthersTab:CreateToggle({
             FollowConnection = nil
         end
 
-        StopFollowPath()
+        HubState.StopFollowPath()
 
         if not Value then
             return
@@ -3766,7 +4210,7 @@ OthersTab:CreateToggle({
                 and os.clock() - FollowLastRepath > 0.2 then
 
                 FollowLastRepath = os.clock()
-                CalculateFollowPath()
+                HubState.CalculateFollowPath()
             end
 
             local Waypoint = FollowWaypoints[FollowWaypointIndex]
@@ -3844,7 +4288,6 @@ OthersTab:CreateSlider({
         SpinSpeed = Value
     end,
 })
-
 -- Visuals Tab Features
 VisualsTab:CreateToggle({
     Name = "Custom Cursor",
@@ -3956,57 +4399,74 @@ VisualsTab:CreateSlider({
         TeamESPTransparency = Value
     end
 })
+VisualsTab:CreateToggle({
+    Name = "Normal Tracers",
+    CurrentValue = false,
+    Flag = "NormalTracersToggle",
+    Callback = function(Value)
+        if Value then EnableNormalTracers() else DisableNormalTracers() end
+    end
+})
+
+VisualsTab:CreateToggle({
+    Name = "Team Tracers",
+    CurrentValue = false,
+    Flag = "TeamTracersToggle",
+    Callback = function(Value)
+        if Value then EnableTeamTracers() else DisableTeamTracers() end
+    end
+})
 -- FOV Circle
-local FOVCircle
-local FOVCircleGui
-local FOVCircleStroke
-local UsesDrawing = Drawing and Drawing.new
+HubState.FOVCircle = nil
+HubState.FOVCircleGui = nil
+HubState.FOVCircleStroke = nil
+HubState.UsesDrawing = Drawing and Drawing.new
 
-if UsesDrawing then
-    FOVCircle = Drawing.new("Circle")
-    FOVCircle.Visible = false
-    FOVCircle.Radius = Radius
-    FOVCircle.Thickness = 2
-    FOVCircle.Filled = false
-    FOVCircle.Transparency = 1
+if HubState.UsesDrawing then
+    HubState.FOVCircle = Drawing.new("Circle")
+    HubState.FOVCircle.Visible = false
+    HubState.FOVCircle.Radius = Radius
+    HubState.FOVCircle.Thickness = 2
+    HubState.FOVCircle.Filled = false
+    HubState.FOVCircle.Transparency = 1
 else
-    FOVCircleGui = Instance.new("ScreenGui")
-    FOVCircleGui.Name = "FOVCircleGui"
-    FOVCircleGui.IgnoreGuiInset = true
-    FOVCircleGui.DisplayOrder = 999998
-    FOVCircleGui.Enabled = false
-    FOVCircleGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    HubState.FOVCircleGui = Instance.new("ScreenGui")
+    HubState.FOVCircleGui.Name = "FOVCircleGui"
+    HubState.FOVCircleGui.IgnoreGuiInset = true
+    HubState.FOVCircleGui.DisplayOrder = 999998
+    HubState.FOVCircleGui.Enabled = false
+    HubState.FOVCircleGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
-    FOVCircle = Instance.new("Frame")
-    FOVCircle.Name = "FOVCircle"
-    FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
-    FOVCircle.BackgroundTransparency = 1
-    FOVCircle.BorderSizePixel = 0
-    FOVCircle.Parent = FOVCircleGui
+    HubState.FOVCircle = Instance.new("Frame")
+    HubState.FOVCircle.Name = "FOVCircle"
+    HubState.FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+    HubState.FOVCircle.BackgroundTransparency = 1
+    HubState.FOVCircle.BorderSizePixel = 0
+    HubState.FOVCircle.Parent = HubState.FOVCircleGui
 
     local Corner = Instance.new("UICorner")
     Corner.CornerRadius = UDim.new(1, 0)
-    Corner.Parent = FOVCircle
+    Corner.Parent = HubState.FOVCircle
 
-    FOVCircleStroke = Instance.new("UIStroke")
-    FOVCircleStroke.Thickness = 2
-    FOVCircleStroke.Color = Color3.fromRGB(255, 255, 255)
-    FOVCircleStroke.Parent = FOVCircle
+    HubState.FOVCircleStroke = Instance.new("UIStroke")
+    HubState.FOVCircleStroke.Thickness = 2
+    HubState.FOVCircleStroke.Color = Color3.fromRGB(255, 255, 255)
+    HubState.FOVCircleStroke.Parent = HubState.FOVCircle
 end
 
-local function UpdateFOVCircle(Position, CircleRadius, Visible)
-    if UsesDrawing then
-        FOVCircle.Position = Position
-        FOVCircle.Radius = CircleRadius
-        FOVCircle.Visible = Visible
+HubState.UpdateFOVCircle = function(Position, CircleRadius, Visible)
+    if HubState.UsesDrawing then
+        HubState.FOVCircle.Position = Position
+        HubState.FOVCircle.Radius = CircleRadius
+        HubState.FOVCircle.Visible = Visible
     else
-        FOVCircle.Position = UDim2.fromOffset(Position.X, Position.Y)
-        FOVCircle.Size = UDim2.fromOffset(CircleRadius * 2, CircleRadius * 2)
-        FOVCircleGui.Enabled = Visible
+        HubState.FOVCircle.Position = UDim2.fromOffset(Position.X, Position.Y)
+        HubState.FOVCircle.Size = UDim2.fromOffset(CircleRadius * 2, CircleRadius * 2)
+        HubState.FOVCircleGui.Enabled = Visible
     end
 end
 
-local function IsVisible(Character)
+HubState.IsVisible = function(Character)
     if not WallCheck then
         return true
     end
@@ -4028,7 +4488,7 @@ local function IsVisible(Character)
     return Result and Result.Instance:IsDescendantOf(Character)
 end
 
-local function GetAimPosition()
+HubState.GetAimPosition = function()
     if AimMethod == "Middle of screen" then
         local ViewportSize = Camera.ViewportSize
         return Vector2.new(
@@ -4040,8 +4500,8 @@ local function GetAimPosition()
     return UserInputService:GetMouseLocation()
 end
 
-local function GetClosestTarget()
-    local AimPosition = GetAimPosition()
+HubState.GetClosestTarget = function()
+    local AimPosition = HubState.GetAimPosition()
     local ClosestTarget = nil
     local ClosestDistance = Radius
 
@@ -4064,7 +4524,7 @@ local function GetClosestTarget()
                         ).Magnitude
 
                         if Distance <= ClosestDistance then
-                            if IsVisible(Character) then
+                            if HubState.IsVisible(Character) then
                                 ClosestDistance = Distance
                                 ClosestTarget = TargetPart
                             end
@@ -4079,15 +4539,15 @@ local function GetClosestTarget()
 end
 -- ONE aimbot loop only
 RunService.RenderStepped:Connect(function()
-    local AimPosition = GetAimPosition()
+    local AimPosition = HubState.GetAimPosition()
 
-    UpdateFOVCircle(AimPosition, Radius, AimbotEnabled)
+    HubState.UpdateFOVCircle(AimPosition, Radius, AimbotEnabled)
 
     if not AimbotEnabled then
         return
     end
 
-    local Target = GetClosestTarget()
+    local Target = HubState.GetClosestTarget()
 
     if not Target then
         return
@@ -4214,7 +4674,7 @@ VisualsTab:CreateSlider({
     end
 })
 --Movement Tabs
-local function GetHumanoid()
+HubState.GetHumanoid = function()
     local Character = LocalPlayer.Character
     if not Character then
         return nil
@@ -4223,8 +4683,8 @@ local function GetHumanoid()
     return Character:FindFirstChildOfClass("Humanoid")
 end
 
-local function ApplySpeed()
-    local Humanoid = GetHumanoid()
+HubState.ApplySpeed = function()
+    local Humanoid = HubState.GetHumanoid()
     if not Humanoid or not SpeedEnabled then
         return
     end
@@ -4243,8 +4703,8 @@ local function ApplySpeed()
     Humanoid.WalkSpeed = CurrentSpeed
 end
 
-local function ApplyJump()
-    local Humanoid = GetHumanoid()
+HubState.ApplyJump = function()
+    local Humanoid = HubState.GetHumanoid()
     if not Humanoid or not JumpEnabled then
         return
     end
@@ -4267,8 +4727,8 @@ local function ApplyJump()
     end
 end
 
-local function RestoreMovement()
-    local Humanoid = GetHumanoid()
+HubState.RestoreMovement = function()
+    local Humanoid = HubState.GetHumanoid()
     local Original = Humanoid and OriginalMovementValues[Humanoid]
 
     if not Humanoid or not Original then
@@ -4281,20 +4741,20 @@ local function RestoreMovement()
     OriginalMovementValues[Humanoid] = nil
 end
 
-local function UpdateMovement()
+HubState.UpdateMovement = function()
     if SpeedEnabled then
-        ApplySpeed()
+        HubState.ApplySpeed()
     end
 
     if JumpEnabled then
-        ApplyJump()
+        HubState.ApplyJump()
     end
 end
 
-local function UpdateMovementConnection()
+HubState.UpdateMovementConnection = function()
     if SpeedEnabled or JumpEnabled then
         if not MovementMaintenanceConnection then
-            MovementMaintenanceConnection = RunService.Heartbeat:Connect(UpdateMovement)
+            MovementMaintenanceConnection = RunService.Heartbeat:Connect(HubState.UpdateMovement)
         end
     elseif MovementMaintenanceConnection then
         MovementMaintenanceConnection:Disconnect()
@@ -4575,7 +5035,7 @@ function ExtraMovementState.StartFloatPlatform()
         )
     end)
 end
-local function StopFly()
+HubState.StopFly = function()
     if FlyConnection then
         FlyConnection:Disconnect()
         FlyConnection = nil
@@ -4592,7 +5052,7 @@ local function StopFly()
     end
 end
 
-local function IsFlyKeyBlocked(KeyCode)
+HubState.IsFlyKeyBlocked = function(KeyCode)
     for _, Prompt in ipairs(workspace:GetDescendants()) do
         if Prompt:IsA("ProximityPrompt")
             and Prompt.Enabled
@@ -4617,8 +5077,8 @@ local function IsFlyKeyBlocked(KeyCode)
     return false
 end
 
-local function StartFly()
-    StopFly()
+HubState.StartFly = function()
+    HubState.StopFly()
 
     FlyConnection = RunService.Heartbeat:Connect(function()
         local Character = LocalPlayer.Character
@@ -4701,14 +5161,14 @@ local function StartFly()
             if UserInputService:IsKeyDown(Enum.KeyCode.E)
                 and not ExtraMovementState.FloatPlatformEnabled
                 and not ControlDown
-                and not IsFlyKeyBlocked(Enum.KeyCode.E) then
+                and not HubState.IsFlyKeyBlocked(Enum.KeyCode.E) then
                 Vertical += 1
             end
 
             if UserInputService:IsKeyDown(Enum.KeyCode.Q)
                 and not ExtraMovementState.FloatPlatformEnabled
                 and not ControlDown
-                and not IsFlyKeyBlocked(Enum.KeyCode.Q) then
+                and not HubState.IsFlyKeyBlocked(Enum.KeyCode.Q) then
                 Vertical -= 1
             end
         end
@@ -4725,7 +5185,7 @@ end
 -- Reapply after respawn
 LocalPlayer.CharacterAdded:Connect(function(character)
     if FlyEnabled then
-        task.defer(StartFly)
+        task.defer(HubState.StartFly)
     end
 
     local humanoid = character:WaitForChild("Humanoid")
@@ -4800,12 +5260,12 @@ MovementTab:CreateToggle({
         SpeedEnabled = Value
 
         if Value then
-            ApplySpeed()
+            HubState.ApplySpeed()
         else
-            RestoreMovement()
+            HubState.RestoreMovement()
         end
 
-        UpdateMovementConnection()
+        HubState.UpdateMovementConnection()
     end
 })
 
@@ -4817,7 +5277,7 @@ MovementTab:CreateSlider({
     Flag = "UniversalSpeedValue",
     Callback = function(Value)
         CurrentSpeed = Value
-        ApplySpeed()
+        HubState.ApplySpeed()
     end
 })
 
@@ -4831,7 +5291,7 @@ MovementTab:CreateToggle({
         if Value then
             task.spawn(function()
                 while SpeedLoop do
-                    ApplySpeed()
+                    HubState.ApplySpeed()
                     task.wait(0.1)
                 end
             end)
@@ -4847,9 +5307,9 @@ MovementTab:CreateToggle({
         FlyEnabled = Value
 
         if Value then
-            StartFly()
+            HubState.StartFly()
         else
-            StopFly()
+            HubState.StopFly()
         end
     end
 })
@@ -4864,8 +5324,6 @@ MovementTab:CreateSlider({
         FlySpeed = Value
     end
 })
-
-MovementTab:CreateSection("Fake Invisibility")
 
 MovementTab:CreateToggle({
     Name = "Fake Invis",
@@ -4914,8 +5372,6 @@ MovementTab:CreateToggle({
         ExtraMovementState.UpdateFakeInvisHighlight()
     end
 })
-
-MovementTab:CreateSection("Float Platform")
 
 MovementTab:CreateToggle({
     Name = "Float",
@@ -5065,6 +5521,22 @@ MovementTab:CreateToggle({
 })
 
 MovementTab:CreateToggle({
+    Name = "Auto Wallhop",
+    CurrentValue = false,
+    Flag = "WallhopHelper",
+
+    Callback = function(Value)
+        WallhopEnabled = Value
+
+        if Value then
+            EnableWallhop()
+        else
+            DisableWallhop()
+        end
+    end
+})
+
+MovementTab:CreateToggle({
     Name = "Auto Jump",
     CurrentValue = false,
     Flag = "AutoJump",
@@ -5099,12 +5571,12 @@ MovementTab:CreateToggle({
         JumpEnabled = Value
 
         if Value then
-            ApplyJump()
+            HubState.ApplyJump()
         else
-            RestoreMovement()
+            HubState.RestoreMovement()
         end
 
-        UpdateMovementConnection()
+        HubState.UpdateMovementConnection()
     end
 })
 
@@ -5116,7 +5588,7 @@ MovementTab:CreateSlider({
     Flag = "UniversalJumpValue",
     Callback = function(Value)
         CurrentJump = Value
-        ApplyJump()
+        HubState.ApplyJump()
     end
 })
 
@@ -5130,7 +5602,7 @@ MovementTab:CreateToggle({
         if Value then
             task.spawn(function()
                 while JumpLoop do
-                    ApplyJump()
+                    HubState.ApplyJump()
                     task.wait(0.1)
                 end
             end)
@@ -5570,40 +6042,51 @@ SettingsTab:CreateButton({
    end,
 })
 
--- Auto Reconnect on Kick/Crash
--- Needs the script running in your executor's auto-execute so it re-runs when Roblox reopens.
--- A kicked/crashed session destroys this script entirely, so nothing here can act mid-crash -
--- this only works by detecting, on the NEXT launch, that the last session ended without you
--- stopping it yourself.
+-- Auto Reconnect
+-- Persists the setting and last server. A pending marker prevents repeated teleport loops.
 do
     local AR = {
         File = "MOUSED_AutoReconnect.json",
         Enabled = false,
         SameServer = false,
+        Pending = false,
+        SourceJobId = "",
+        TargetJobId = "",
     }
 
     function AR.Supported()
-        return typeof(isfile) == "function"
-            and typeof(readfile) == "function"
-            and typeof(writefile) == "function"
+        return type(isfile) == "function"
+            and type(readfile) == "function"
+            and type(writefile) == "function"
     end
 
     function AR.Save()
         if not AR.Supported() then
-            return
+            return false
         end
 
-        pcall(function()
-            writefile(AR.File, HttpService:JSONEncode({
-                Enabled = AR.Enabled,
-                PlaceId = game.PlaceId,
-                JobId = game.JobId,
-            }))
+        local Data = {
+            Enabled = AR.Enabled,
+            SameServer = AR.SameServer,
+            Pending = AR.Pending,
+            PlaceId = game.PlaceId,
+            SourceJobId = AR.SourceJobId ~= "" and AR.SourceJobId or game.JobId,
+            TargetJobId = AR.TargetJobId,
+        }
+
+        local Ok = pcall(function()
+            writefile(AR.File, HttpService:JSONEncode(Data))
         end)
+        return Ok
     end
 
     function AR.Load()
-        if not AR.Supported() or not isfile(AR.File) then
+        if not AR.Supported() then
+            return nil
+        end
+
+        local ExistsOk, Exists = pcall(isfile, AR.File)
+        if not ExistsOk or not Exists then
             return nil
         end
 
@@ -5617,82 +6100,179 @@ do
         return nil
     end
 
-    -- Runs once when this script loads. If the last session was still marked Enabled
-    -- and we're now in a different server, the last session ended without a clean stop -
-    -- rejoin. If it's the same server (this script just got re-run manually), do nothing.
-    function AR.CheckOnStartup()
-        local Data = AR.Load()
-        if not Data or not Data.Enabled or Data.PlaceId ~= game.PlaceId or Data.JobId == game.JobId then
+    function AR.Notify(Message)
+        Rayfield:Notify({
+            Title = "Auto Reconnect",
+            Content = Message,
+            Duration = 5
+        })
+    end
+
+    function AR.MarkReconnected()
+        AR.Pending = false
+        AR.SourceJobId = game.JobId
+        AR.TargetJobId = ""
+        AR.Save()
+    end
+
+    function AR.CheckOnStartup(Data)
+        if not Data or Data.Enabled ~= true or tonumber(Data.PlaceId) ~= game.PlaceId then
             return
         end
 
-        task.wait(3) -- give the place a moment to finish loading before jumping again
+        AR.Enabled = true
+        AR.SameServer = Data.SameServer == true
+        AR.Pending = Data.Pending == true
+        AR.SourceJobId = tostring(Data.SourceJobId or Data.JobId or "")
+        AR.TargetJobId = tostring(Data.TargetJobId or "")
 
-        pcall(function()
-            if AR.SameServer and Data.JobId and Data.JobId ~= "" then
-                TeleportService:TeleportToPlaceInstance(Data.PlaceId, Data.JobId)
-            else
-                TeleportService:Teleport(Data.PlaceId)
+        -- If the previous launch was already reconnecting, detect arrival and re-arm.
+        if AR.Pending then
+            local Arrived = false
+
+            if AR.SameServer and AR.TargetJobId ~= "" then
+                Arrived = game.JobId == AR.TargetJobId
+            elseif not AR.SameServer and AR.SourceJobId ~= "" then
+                Arrived = game.JobId ~= AR.SourceJobId
+            end
+
+            if Arrived then
+                AR.MarkReconnected()
+                return
+            end
+
+            -- Still in the source server: leave the pending attempt alone to avoid
+            -- issuing duplicate teleports if the script is re-executed.
+            if game.JobId == AR.SourceJobId then
+                return
+            end
+        elseif AR.SourceJobId ~= "" and game.JobId == AR.SourceJobId then
+            -- Same session (for example, the executor re-ran the script).
+            return
+        end
+
+        -- Arm a single reconnect attempt before teleporting. The pending marker is
+        -- updated on arrival, which prevents an endless server-to-server teleport loop.
+        AR.Pending = true
+        AR.SourceJobId = game.JobId
+        AR.TargetJobId = AR.SameServer and tostring(Data.SourceJobId or Data.JobId or "") or ""
+        if not AR.Save() then
+            AR.Pending = false
+            AR.Notify("Couldn't save reconnect state. Check that file read/write functions are supported.")
+            return
+        end
+
+        task.delay(5, function()
+            if not AR.Enabled or not AR.Pending then
+                return
+            end
+
+            local Ok, ErrorMessage = pcall(function()
+                if AR.SameServer and AR.TargetJobId ~= "" then
+                    TeleportService:TeleportToPlaceInstance(
+                        game.PlaceId,
+                        AR.TargetJobId,
+                        LocalPlayer
+                    )
+                else
+                    TeleportService:Teleport(game.PlaceId, LocalPlayer)
+                end
+            end)
+
+            if not Ok then
+                AR.Pending = false
+                AR.TargetJobId = ""
+                AR.SourceJobId = game.JobId
+                AR.Save()
+                AR.Notify("Reconnect request failed: " .. tostring(ErrorMessage))
             end
         end)
     end
 
     local StartupData = AR.Load()
-    AR.CheckOnStartup()
+
+    if StartupData then
+        AR.Enabled = StartupData.Enabled == true
+        AR.SameServer = StartupData.SameServer == true
+    end
+
+    TeleportService.TeleportInitFailed:Connect(function(Player, Result, ErrorMessage)
+        if Player ~= LocalPlayer or not AR.Pending then
+            return
+        end
+
+        AR.Pending = false
+        AR.TargetJobId = ""
+        AR.SourceJobId = game.JobId
+        AR.Save()
+        AR.Notify("Teleport failed (" .. tostring(Result) .. "): " .. tostring(ErrorMessage))
+    end)
 
     SettingsTab:CreateToggle({
-        Name = "Auto Reconnect on Kick/Crash",
-        CurrentValue = StartupData ~= nil and StartupData.Enabled or false,
+        Name = "Auto Reconnect",
+        CurrentValue = AR.Enabled,
         Flag = "AutoReconnect",
         Callback = function(Value)
             AR.Enabled = Value
+            AR.Pending = false
+            AR.SourceJobId = game.JobId
+            AR.TargetJobId = ""
 
             if Value and not AR.Supported() then
-                Rayfield:Notify({
-                    Title = "Auto Reconnect",
-                    Content = "Your executor doesn't expose writefile/readfile/isfile, so this can't persist across a crash.",
-                    Duration = 6
-                })
+                AR.Enabled = false
+                AR.Save()
+                AR.Notify("This executor doesn't support the file functions needed to remember this setting.")
+                return
             end
 
-            AR.Save()
+            if not AR.Save() then
+                AR.Notify("Couldn't save the setting. Check file read/write support.")
+            else
+                AR.Notify(Value and "Enabled. A reconnect will be attempted after the next unexpected disconnect." or "Disabled.")
+            end
         end,
     })
 
     SettingsTab:CreateToggle({
         Name = "Reconnect: Same Server",
-        CurrentValue = false,
+        CurrentValue = AR.SameServer,
         Flag = "AutoReconnectSameServer",
         Callback = function(Value)
             AR.SameServer = Value
+            if AR.Enabled then
+                AR.Save()
+            end
         end,
     })
 
-    -- A deliberate stop (Destroy UI) counts as a clean exit, so the next run doesn't reconnect
+    -- Check after the UI has had time to finish creating.
+    AR.CheckOnStartup(StartupData)
+
+    -- Destroy UI is treated as an intentional stop.
     table.insert(ExtraCleanups, function()
         AR.Enabled = false
+        AR.Pending = false
         AR.Save()
     end)
 end
 
-
-local FOV = Camera.FieldOfView
+HubState.FOV = Camera.FieldOfView
 
 SettingsTab:CreateSlider({
     Name = "FOV",
     Range = {40, 120},
     Increment = 1,
-    CurrentValue = FOV,
+    CurrentValue = HubState.FOV,
     Flag = "FOVSlider",
     Callback = function(Value)
-        FOV = Value
+        HubState.FOV = Value
     end,
 })
 
 SettingsTab:CreateButton({
     Name = "Update FOV",
     Callback = function()
-        Camera.FieldOfView = FOV
+        Camera.FieldOfView = HubState.FOV
 
         Rayfield:Notify({
             Title = "FOV Updated",
@@ -5763,7 +6343,16 @@ SettingsTab:CreateToggle({
 SettingsTab:CreateButton({
     Name = "🚨 Panic Button",
     Callback = function()
-        -- Disable movement features
+        local Errors = {}
+        local function SafeStop(Label, Callback)
+            local Success, ErrorMessage = pcall(Callback)
+            if not Success then
+                table.insert(Errors, Label .. ": " .. tostring(ErrorMessage))
+            end
+        end
+
+        -- Immediately disable feature state flags so running loops stop on
+        -- their next check.
         SpeedEnabled = false
         SpeedLoop = false
         JumpEnabled = false
@@ -5773,58 +6362,170 @@ SettingsTab:CreateButton({
         HipHeightEnabled = false
         NoclipEnabled = false
         FlyEnabled = false
+        WallhopEnabled = false
+        AimbotEnabled = false
+        AntiAFK = false
+        AntiFlingEnabled = false
+        AntiTouchEnabled = false
+        InstantPromptsEnabled = false
+        InfiniteZoom = false
+        FollowEnabled = false
+        bypassEnabled = false
+        XRayEnabled = false
+        FullbrightEnabled = false
+        RemoveFogEnabled = false
+        ESPEnabled = false
+        TeamESPEnabled = false
+        NormalTracersEnabled = false
+        TeamTracersEnabled = false
+        ScrollZoomEnabled = false
         ExtraMovementState.FakeInvisEnabled = false
         ExtraMovementState.FloatPlatformEnabled = false
-        -- Stop active connections
-        if JumpConnection then
-            JumpConnection:Disconnect()
+
+        -- Stop movement loops and restore the local character.
+        SafeStop("Jump connections", function()
+            if JumpConnection then JumpConnection:Disconnect() end
+            if JumpInputBeganConnection then JumpInputBeganConnection:Disconnect() end
+            if JumpInputEndedConnection then JumpInputEndedConnection:Disconnect() end
             JumpConnection = nil
-        end
-
-        if JumpInputBeganConnection then
-            JumpInputBeganConnection:Disconnect()
             JumpInputBeganConnection = nil
-        end
-
-        if JumpInputEndedConnection then
-            JumpInputEndedConnection:Disconnect()
             JumpInputEndedConnection = nil
-        end
-        -- Stop Fly
-        StopFly()
-        ExtraMovementState.StopFakeInvis()
-        ExtraMovementState.StopFloatPlatform()
-        -- Restore normal movement
-        RestoreMovement()
-        -- Restore gravity
-        Workspace.Gravity = DefaultGravity
-        -- Restore hip height
-        local Character = LocalPlayer.Character
-        local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+            JumpInputHeld = false
+        end)
+        SafeStop("Fly", HubState.StopFly)
+        SafeStop("Fake invisibility", ExtraMovementState.StopFakeInvis)
+        SafeStop("Float platform", ExtraMovementState.StopFloatPlatform)
+        SafeStop("Wallhop", DisableWallhop)
+        SafeStop("Feather fall", Feather.Stop)
+        SafeStop("Movement restoration", HubState.RestoreMovement)
 
-        if Humanoid and OriginalHipHeight[Humanoid] then
-            Humanoid.HipHeight = OriginalHipHeight[Humanoid]
-        end
-        -- Restore collisions
-        if Character then
-            for _, Part in ipairs(Character:GetDescendants()) do
-                if Part:IsA("BasePart") and OriginalNoclipCanCollide[Part] ~= nil then
-                    Part.CanCollide = OriginalNoclipCanCollide[Part]
+        SafeStop("Noclip", function()
+            if NoclipConnection then NoclipConnection:Disconnect(); NoclipConnection = nil end
+            if NoclipDescendantConnection then NoclipDescendantConnection:Disconnect(); NoclipDescendantConnection = nil end
+            for Part, Original in pairs(OriginalNoclipCanCollide) do
+                if Part and Part.Parent then Part.CanCollide = Original end
+                OriginalNoclipCanCollide[Part] = nil
+            end
+        end)
+
+        SafeStop("Gravity", function()
+            Workspace.Gravity = DefaultGravity
+        end)
+        SafeStop("Hip height", function()
+            local Character = LocalPlayer.Character
+            local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+            if Humanoid and OriginalHipHeight[Humanoid] ~= nil then
+                Humanoid.HipHeight = OriginalHipHeight[Humanoid]
+            end
+        end)
+
+        -- Stop other utility loops and undo their local changes.
+        SafeStop("Anti-AFK", function()
+            if AntiAFKConnection then AntiAFKConnection:Disconnect(); AntiAFKConnection = nil end
+        end)
+        SafeStop("Anti-fling", function()
+            if AntiFlingConnection then AntiFlingConnection:Disconnect(); AntiFlingConnection = nil end
+            for Part, Original in pairs(OriginalCanCollide) do
+                if Part and Part.Parent then Part.CanCollide = Original end
+                OriginalCanCollide[Part] = nil
+            end
+        end)
+        SafeStop("Anti-touch", function()
+            if AntiTouchCharacterConnection then AntiTouchCharacterConnection:Disconnect(); AntiTouchCharacterConnection = nil end
+            if AntiTouchDescendantConnection then AntiTouchDescendantConnection:Disconnect(); AntiTouchDescendantConnection = nil end
+            if AntiTouchLoop then task.cancel(AntiTouchLoop); AntiTouchLoop = nil end
+            ApplyAntiTouch(LocalPlayer.Character)
+        end)
+        SafeStop("Instant prompts", function()
+            if PromptAddedConnection then PromptAddedConnection:Disconnect(); PromptAddedConnection = nil end
+            for Prompt, OriginalDuration in pairs(OriginalHoldDurations) do
+                if Prompt and Prompt.Parent then Prompt.HoldDuration = OriginalDuration end
+                OriginalHoldDurations[Prompt] = nil
+            end
+        end)
+        SafeStop("Infinite zoom", function()
+            LocalPlayer.CameraMaxZoomDistance = 128
+        end)
+        SafeStop("Scroll zoom", DisableScrollZoom)
+        SafeStop("Follow player", function()
+            if FollowConnection then FollowConnection:Disconnect(); FollowConnection = nil end
+            HubState.StopFollowPath()
+        end)
+        SafeStop("Spin bot", function()
+            if SpinConnection then SpinConnection:Disconnect(); SpinConnection = nil end
+        end)
+
+        -- Turn off visual overlays and restore any properties they changed.
+        SafeStop("Normal ESP", DisableNormalESP)
+        SafeStop("Team ESP", DisableTeamESP)
+        SafeStop("Normal tracers", DisableNormalTracers)
+        SafeStop("Team tracers", DisableTeamTracers)
+        SafeStop("Custom cursor", DisableCustomCursor)
+        SafeStop("X-Ray", function()
+            for Object, Transparency in pairs(OriginalTransparency) do
+                if Object and Object.Parent then Object.Transparency = Transparency end
+                OriginalTransparency[Object] = nil
+            end
+        end)
+        SafeStop("Lighting effects", ApplyLightingOverrides)
+        SafeStop("FPS Booster", HubState.DisableFPSBooster)
+        SafeStop("3D rendering", function()
+            RunService:Set3dRenderingEnabled(true)
+        end)
+        SafeStop("FOV circle", function()
+            if HubState.FOVCircle then
+                if HubState.UsesDrawing then
+                    HubState.FOVCircle.Visible = false
+                elseif HubState.FOVCircleGui then
+                    HubState.FOVCircleGui.Enabled = false
                 end
             end
-        end
-        -- Reset common movement values
-        if Humanoid then
-            Humanoid.WalkSpeed = 16
-            Humanoid.JumpPower = 50
-            Humanoid.JumpHeight = 7.2
-        end
+        end)
+
+        -- Restore camera control if spectating was active.
+        SafeStop("Spectating", function()
+            HubState.StopSpectating()
+            local CurrentCamera = Workspace.CurrentCamera
+            local Character = LocalPlayer.Character
+            local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+            if CurrentCamera and Humanoid then
+                CurrentCamera.CameraType = Enum.CameraType.Custom
+                CurrentCamera.CameraSubject = Humanoid
+            end
+        end)
+
+        -- Stop any active weld and restore the game's fallen-parts setting.
+        SafeStop("Welder", UnweldAll)
+        SafeStop("Fallen parts setting", function()
+            Workspace.FallenPartsDestroyHeight = OriginalFPDH
+        end)
+
+        -- Restore default movement values after stopping all movement features.
+        SafeStop("Character movement values", function()
+            local Character = LocalPlayer.Character
+            local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+            if Humanoid then
+                Humanoid.WalkSpeed = 16
+                Humanoid.JumpPower = 50
+                Humanoid.JumpHeight = 7.2
+            end
+        end)
+
+        SafeStop("Gameplay pause notification", function()
+            game:GetService("GuiService"):SetGameplayPausedNotificationEnabled(true)
+        end)
 
         Rayfield:Notify({
             Title = "Panic Button",
-            Content = "Movement features disabled and character restored.",
-            Duration = 3
+            Content = #Errors == 0
+                and "Active hub features stopped and local settings restored."
+                or ("Stopped with " .. #Errors .. " cleanup warning(s). Check F9 console."),
+            Duration = 4
         })
+
+        for _, ErrorMessage in ipairs(Errors) do
+            warn("[MOUSED Panic Button] " .. ErrorMessage)
+        end
     end
 })
 
@@ -5856,9 +6557,9 @@ SettingsTab:CreateParagraph({
 
 SettingsTab:CreateParagraph({
     Title = "Version",
-    Content = "1.3.1"
+    Content = "1.3.2"
 })
-local function NotifyWelderCompatibility()
+HubState.NotifyWelderCompatibility = function()
     local Missing = {}
     local Warnings = {}
 
@@ -5917,7 +6618,7 @@ local function NotifyWelderCompatibility()
     })
 end
 
-local function NotifyExecutorCapabilities()
+HubState.NotifyExecutorCapabilities = function()
     local Missing = {}
 
     if not (Drawing and Drawing.new) then
@@ -5945,11 +6646,11 @@ local function NotifyExecutorCapabilities()
     end
 end
 -- Show success notification
-NotifyExecutorCapabilities()
-NotifyWelderCompatibility()
+HubState.NotifyExecutorCapabilities()
+HubState.NotifyWelderCompatibility()
 Rayfield:Notify({
     Title = "MOUSED hub",
-    Content = "Version 1.3.1 loaded successfully!",
+    Content = "Version 1.3.2 loaded successfully!",
     Duration = 3,
     Image = nil
 })
