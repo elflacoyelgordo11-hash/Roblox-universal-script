@@ -12,8 +12,8 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local Camera = workspace.CurrentCamera
-local TweenService = game:GetService("TweenService")
 local PathfindingService = game:GetService("PathfindingService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 -- Shared state for later hub sections (keeps the chunk below Luau local limits).
 local HubState = {}
 
@@ -65,6 +65,16 @@ local FlySpeed = 50
 local FlyConnection = nil
 local FlyBodyVelocity = nil
 local FlyBodyGyro = nil
+-- Tracks prompts whose UI is currently visible to the local player.
+local FlyShownPrompts = {}
+
+ProximityPromptService.PromptShown:Connect(function(Prompt)
+    FlyShownPrompts[Prompt] = true
+end)
+
+ProximityPromptService.PromptHidden:Connect(function(Prompt)
+    FlyShownPrompts[Prompt] = nil
+end)
 local ExtraMovementState = {
     FakeInvisEnabled = false,
     FakeInvisAccurate = false,
@@ -130,6 +140,61 @@ local SpectatingPlayer = nil
 local OriginalCameraSubject = nil
 local OriginalCameraType = nil
 local TweenSpeed = 50
+
+-- Shared smooth CFrame tween system (Heartbeat interpolation).
+HubState.IsTweening = false
+HubState.TweenGeneration = 0
+
+HubState.StopTween = function()
+    HubState.TweenGeneration = HubState.TweenGeneration + 1
+    HubState.IsTweening = false
+end
+
+HubState.TweenToPosition = function(TargetPosition)
+    if typeof(TargetPosition) ~= "Vector3" then
+        return false
+    end
+
+    local Character = LocalPlayer.Character
+    local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+    if not Character or not Root then
+        return false
+    end
+
+    -- Starting a new tween safely cancels the previous one.
+    HubState.TweenGeneration = HubState.TweenGeneration + 1
+    local ThisTween = HubState.TweenGeneration
+    HubState.IsTweening = true
+
+    local StartPosition = Root.Position
+    local Distance = (StartPosition - TargetPosition).Magnitude
+    local Duration = math.max(Distance / math.max(TweenSpeed, 1), 0.05)
+    local Rotation = Root.CFrame - Root.Position
+    local StartTime = os.clock()
+
+    while HubState.IsTweening
+        and HubState.TweenGeneration == ThisTween
+        and Character == LocalPlayer.Character
+        and Root.Parent do
+
+        local Alpha = math.clamp((os.clock() - StartTime) / Duration, 0, 1)
+        local Position = StartPosition:Lerp(TargetPosition, Alpha)
+
+        Root.CFrame = CFrame.new(Position) * Rotation
+
+        if Alpha >= 1 then
+            break
+        end
+
+        RunService.Heartbeat:Wait()
+    end
+
+    if HubState.TweenGeneration == ThisTween then
+        HubState.IsTweening = false
+    end
+
+    return HubState.TweenGeneration == ThisTween
+end
 local FollowEnabled = false
 local FollowConnection
 local FollowPath = nil
@@ -161,12 +226,8 @@ local WeldOffsetX = 0
 local WeldOffsetY = 0
 local WeldOffsetZ = 0
 local CarpetAnimID = 282574440
-local BackpackAnimID = 178130996
 local AttackAnimID = 259438880
-local HeadSitAnimID = 178130996
 local BangAnimID = 148840371
-local FrontSitAnimID = HeadSitAnimID
-local RideAnimID = BackpackAnimID
 local AnimTrack = nil
 --Wallhop
 local function DisconnectWallhopMobile()
@@ -428,7 +489,7 @@ local function GetTargetRoot(character)
         or (humanoid and humanoid.RootPart)
 end
 
-local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
+local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId, ForceSit, AnimSpeed)
     local Character = Speaker and Speaker.Character
     if not Character or not TargetPart or not TargetPart:IsA("BasePart") then
         return nil
@@ -441,8 +502,17 @@ local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
     local Weld = {
         Destroyed = false,
         Connection = nil,
-        OriginalProperties = {}
+        OriginalProperties = {},
+        OriginalSit = Humanoid.Sit,
+        AnimationLoadError = nil
     }
+
+    -- Use the Humanoid's built-in seated state instead of an animation asset.
+    if ForceSit then
+        pcall(function()
+            Humanoid.Sit = true
+        end)
+    end
 
     -- Save and temporarily change character-part physics properties.
     for _, Part in ipairs(Character:GetDescendants()) do
@@ -457,18 +527,37 @@ local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
     end
 
     local AnimTrack
+    local AnimationLoadError
     if AnimId and tostring(AnimId) ~= "0" then
+        -- Animator is normally inserted by Roblox, but create one if this
+        -- character does not have it yet.
         local Animator = Humanoid:FindFirstChildOfClass("Animator")
-        if Animator then
-            local Animation = Instance.new("Animation")
-            Animation.AnimationId = "rbxassetid://" .. tostring(AnimId)
-            pcall(function()
-                AnimTrack = Animator:LoadAnimation(Animation)
-                AnimTrack:Play()
-            end)
-            Animation:Destroy()
+        if not Animator then
+            Animator = Instance.new("Animator")
+            Animator.Parent = Humanoid
         end
+
+        local Animation = Instance.new("Animation")
+        Animation.AnimationId = "rbxassetid://" .. tostring(AnimId)
+
+        local Loaded, Result = pcall(function()
+            local Track = Animator:LoadAnimation(Animation)
+            Track.Priority = Enum.AnimationPriority.Action
+            Track.Looped = true
+            Track:Play(0.15, 1, AnimSpeed or 1)
+            return Track
+        end)
+
+        if Loaded then
+            AnimTrack = Result
+        else
+            AnimationLoadError = tostring(Result)
+            warn("[MOUSED Hub] Could not load animation " .. tostring(AnimId) .. ": " .. AnimationLoadError)
+        end
+
+        Animation:Destroy()
     end
+    Weld.AnimationLoadError = AnimationLoadError
 
     function Weld:Destroy()
         if Weld.Destroyed then return end
@@ -479,10 +568,39 @@ local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
             Weld.Connection = nil
         end
 
+        -- Stop any catalog-emote loop attached to this weld.
+        if Weld.EmoteLoopConnection then
+            Weld.EmoteLoopConnection:Disconnect()
+            Weld.EmoteLoopConnection = nil
+        end
+
+        if Weld.BangTrack then
+            pcall(function() Weld.BangTrack:Stop(0.1) end)
+            pcall(function() Weld.BangTrack:Destroy() end)
+            Weld.BangTrack = nil
+        end
+
+        -- Restore the default character animation script when unwelding.
+        if Weld.AnimateScript and Weld.AnimateScript.Parent then
+            pcall(function()
+                Weld.AnimateScript.Enabled = Weld.AnimateWasEnabled
+            end)
+            Weld.AnimateScript = nil
+        end
+
         if AnimTrack then
             pcall(function() AnimTrack:Stop() end)
             pcall(function() AnimTrack:Destroy() end)
             AnimTrack = nil
+        end
+
+        if Humanoid and Humanoid.Parent then
+            pcall(function()
+                Humanoid.Sit = Weld.OriginalSit
+                if not Weld.OriginalSit then
+                    Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+                end
+            end)
         end
 
         for Part, Properties in pairs(Weld.OriginalProperties) do
@@ -509,6 +627,22 @@ local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
         -- Local visual positioning only; this does not force server replication.
         Root.CFrame = TargetPart.CFrame * (Offset or CFrame.new())
 
+        -- Keep the built-in seated state active for the four sit-style presets.
+        -- Roblox can clear Humanoid.Sit during character movement, so re-apply
+        -- it while this weld is alive rather than setting it only once.
+        if ForceSit and Humanoid.Parent then
+            if not Humanoid.Sit then
+                pcall(function()
+                    Humanoid.Sit = true
+                end)
+            end
+            if Humanoid:GetState() ~= Enum.HumanoidStateType.Seated then
+                pcall(function()
+                    Humanoid:ChangeState(Enum.HumanoidStateType.Seated)
+                end)
+            end
+        end
+
         if WeldCopyVelocity then
             Root.AssemblyLinearVelocity = TargetPart.AssemblyLinearVelocity
             Root.AssemblyAngularVelocity = TargetPart.AssemblyAngularVelocity
@@ -518,8 +652,8 @@ local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
     return Weld
 end
 
-local function WeldTo(TargetPart, Offset, Speaker, AnimId)
-    return CreateLocalWeld(TargetPart, Offset, Speaker, AnimId)
+local function WeldTo(TargetPart, Offset, Speaker, AnimId, ForceSit, AnimSpeed)
+    return CreateLocalWeld(TargetPart, Offset, Speaker, AnimId, ForceSit, AnimSpeed)
 end
 
 local function JustWeld(FakePart, Offset, Speaker, AnimationId)
@@ -2505,15 +2639,7 @@ OthersTab:CreateButton({
             end
 
             local TargetPosition = Mouse.Hit.Position + Vector3.new(0, 3, 0)
-            local Distance = (Root.Position - TargetPosition).Magnitude
-            local Duration = math.max(Distance / math.max(TweenSpeed, 1), 0.1)
-            local Tween = TweenService:Create(
-                Root,
-                TweenInfo.new(Duration, Enum.EasingStyle.Linear),
-                {CFrame = CFrame.new(TargetPosition)}
-            )
-
-            Tween:Play()
+            HubState.TweenToPosition(TargetPosition)
         end)
 
         Tool.Parent = Backpack
@@ -2712,17 +2838,7 @@ local function TweenToSavedPosition()
         return
     end
 
-    local TargetCFrame = CFrame.new(SavedPosition + Vector3.new(0, 3, 0))
-    local Distance = (Root.Position - TargetCFrame.Position).Magnitude
-    local Duration = math.clamp(Distance / 75, 0.2, 1.2)
-
-    local Tween = TweenService:Create(
-        Root,
-        TweenInfo.new(Duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
-        {CFrame = TargetCFrame}
-    )
-
-    Tween:Play()
+    HubState.TweenToPosition(SavedPosition + Vector3.new(0, 3, 0))
 end
 
 local function WalkToSavedPosition()
@@ -2933,16 +3049,7 @@ OthersTab:CreateButton({
             return
         end
 
-        local TargetCFrame = TargetPart.CFrame + Vector3.new(0, 3, 0)
-        local Duration = math.clamp((Root.Position - TargetCFrame.Position).Magnitude / 75, 0.2, 1.2)
-
-        local Tween = TweenService:Create(
-            Root,
-            TweenInfo.new(Duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
-            {CFrame = TargetCFrame}
-        )
-
-        Tween:Play()
+        HubState.TweenToPosition(TargetPart.Position + Vector3.new(0, 3, 0))
     end,
 })
 
@@ -3471,17 +3578,9 @@ OthersTab:CreateButton({
             return
         end
 
-        local TargetCFrame = HubState.LastDeathCFrame + Vector3.new(0, 3, 0)
-        local Distance = (Root.Position - TargetCFrame.Position).Magnitude
-        local Duration = math.clamp(Distance / 75, 0.2, 1.2)
-
-        local Tween = TweenService:Create(
-            Root,
-            TweenInfo.new(Duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
-            {CFrame = TargetCFrame}
+        HubState.TweenToPosition(
+            HubState.LastDeathCFrame.Position + Vector3.new(0, 3, 0)
         )
-
-        Tween:Play()
     end
 })
 
@@ -3656,7 +3755,7 @@ OthersTab:CreateButton({
 
         if CurrentWeld then CurrentWeld:Destroy() end
         Workspace.FallenPartsDestroyHeight = 0/0
-        CurrentWeld = WeldTo(TRoot, CFrame.new(0, 3, 0), LocalPlayer, HeadSitAnimID)
+        CurrentWeld = WeldTo(TRoot, CFrame.new(0, 3, 0), LocalPlayer, nil, true)
     end,
 })
 
@@ -3683,7 +3782,7 @@ OthersTab:CreateButton({
 
         local rotate180 = CFrame.Angles(0, math.rad(180), 0)
         local bpOffset = CFrame.new(0, 0, 1.05) * rotate180
-        CurrentWeld = WeldTo(TRoot, bpOffset, LocalPlayer, BackpackAnimID)
+        CurrentWeld = WeldTo(TRoot, bpOffset, LocalPlayer, nil, true)
     end,
 })
 
@@ -3803,7 +3902,7 @@ OthersTab:CreateButton({
 
         if CurrentWeld then CurrentWeld:Destroy() end
         Workspace.FallenPartsDestroyHeight = 0/0
-        CurrentWeld = WeldTo(TRoot, CFrame.new(0, -0.2, -1.8) * CFrame.Angles(math.rad(90), 0, math.rad(180)), LocalPlayer, FrontSitAnimID)
+        CurrentWeld = WeldTo(TRoot, CFrame.new(0, -0.2, -1.8) * CFrame.Angles(math.rad(90), 0, math.rad(180)), LocalPlayer, nil, true)
     end,
 })
 
@@ -3836,7 +3935,7 @@ OthersTab:CreateButton({
             ShoulderOffset = CFrame.new(1.25, 1, 0)
         end
 
-        CurrentWeld = WeldTo(TRoot, ShoulderOffset, LocalPlayer, RideAnimID)
+        CurrentWeld = WeldTo(TRoot, ShoulderOffset, LocalPlayer, nil, true)
     end,
 })
 
@@ -3858,9 +3957,155 @@ OthersTab:CreateButton({
         local TRoot = GetTargetRoot(Target.Character)
         if not TRoot then return end
 
-        if CurrentWeld then CurrentWeld:Destroy() end
+        if CurrentWeld then
+            CurrentWeld:Destroy()
+            CurrentWeld = nil
+        end
         Workspace.FallenPartsDestroyHeight = 0/0
-        CurrentWeld = WeldTo(TRoot, CFrame.new(0, 0, 1.3), LocalPlayer, BangAnimID)
+
+        local Character = LocalPlayer.Character
+        local LocalHumanoid = Character
+            and Character:FindFirstChildOfClass("Humanoid")
+        if not LocalHumanoid then
+            Rayfield:Notify({
+                Title = "Bang",
+                Content = "Your character is not loaded yet.",
+                Duration = 3
+            })
+            return
+        end
+
+        local IsR15 = LocalHumanoid.RigType == Enum.HumanoidRigType.R15
+        local EmoteError = nil
+
+        CurrentWeld = WeldTo(
+            TRoot,
+            CFrame.new(0, 0, 1.3),
+            LocalPlayer,
+            IsR15 and nil or BangAnimID,
+            false,
+            1
+        )
+
+        if not CurrentWeld then
+            Rayfield:Notify({
+                Title = "Welder",
+                Content = "Could not create the weld. Check that your character is loaded.",
+                Duration = 3
+            })
+            return
+        end
+
+        if IsR15 then
+            -- Temporarily pause Roblox's default walk/jump animation controller.
+            -- The Bang emote takes over until Unweld restores this script.
+            local AnimateScript = Character and Character:FindFirstChild("Animate")
+            if AnimateScript and AnimateScript:IsA("LocalScript") then
+                CurrentWeld.AnimateScript = AnimateScript
+                CurrentWeld.AnimateWasEnabled = AnimateScript.Enabled
+                AnimateScript.Enabled = false
+            end
+
+            local Animator = LocalHumanoid:FindFirstChildOfClass("Animator")
+            if not Animator then
+                Animator = Instance.new("Animator")
+                Animator.Parent = LocalHumanoid
+            end
+
+            local BangTrack = nil
+            local LastPlayAttempt = 0
+            local RetryInterval = 0.35
+
+            local function PlayCatalogBang()
+                if not CurrentWeld or CurrentWeld.Destroyed then return end
+                if not LocalHumanoid.Parent or not LocalHumanoid.Health or LocalHumanoid.Health <= 0 then return end
+
+                local TracksBefore = {}
+                for _, Track in ipairs(Animator:GetPlayingAnimationTracks()) do
+                    TracksBefore[Track] = true
+                end
+
+                local Played, Result = pcall(function()
+                    local Description = LocalHumanoid.HumanoidDescription
+                    Description:AddEmote("Bang", 5938365243)
+                    return LocalHumanoid:PlayEmoteAsync("Bang")
+                end)
+
+                if not Played then
+                    EmoteError = tostring(Result)
+                    return
+                elseif Result == false then
+                    EmoteError = "Roblox did not start the registered Bang emote."
+                    return
+                end
+
+                EmoteError = nil
+                -- Find the track created by PlayEmoteAsync and keep it looping.
+                task.defer(function()
+                    if not CurrentWeld or CurrentWeld.Destroyed then return end
+                    for _, Track in ipairs(Animator:GetPlayingAnimationTracks()) do
+                        if not TracksBefore[Track] then
+                            BangTrack = Track
+                            CurrentWeld.BangTrack = BangTrack
+                            pcall(function()
+                                BangTrack.Looped = true
+                                BangTrack.Priority = Enum.AnimationPriority.Action4
+                                BangTrack:AdjustSpeed(1.2)
+                            end)
+                            -- Clear any walk/jump tracks that were already active.
+                            for _, OtherTrack in ipairs(Animator:GetPlayingAnimationTracks()) do
+                                if OtherTrack ~= BangTrack then
+                                    pcall(function() OtherTrack:Stop(0.1) end)
+                                end
+                            end
+                        end
+                    end
+                end)
+                LastPlayAttempt = os.clock()
+            end
+
+            -- Start once, then restart the catalog emote whenever movement or
+            -- another character animation interrupts it. The weld owns this
+            -- connection, so Unweld stops the loop as well.
+            PlayCatalogBang()
+            CurrentWeld.EmoteLoopConnection = RunService.Heartbeat:Connect(function()
+                if not CurrentWeld or CurrentWeld.Destroyed then return end
+                if not LocalHumanoid.Parent or LocalHumanoid.Health <= 0 then return end
+
+                local TrackPlaying = false
+                if BangTrack then
+                    local Ok, Playing = pcall(function()
+                        return BangTrack.IsPlaying
+                    end)
+                    TrackPlaying = Ok and Playing
+                end
+
+                if not TrackPlaying and (os.clock() - LastPlayAttempt) >= RetryInterval then
+                    PlayCatalogBang()
+                elseif TrackPlaying then
+                    -- Movement can reset track speed/priority; re-apply while active.
+                    pcall(function()
+                        BangTrack.Looped = true
+                        BangTrack.Priority = Enum.AnimationPriority.Action4
+                        BangTrack:AdjustSpeed(1.6)
+                    end)
+                end
+            end)
+
+            if EmoteError then
+                Rayfield:Notify({
+                    Title = "Bang Emote",
+                    Content = "The R15 catalog emote could not be played: " .. EmoteError,
+                    Duration = 5
+                })
+            else
+                Rayfield:Notify({
+                    Title = "Bang Emote",
+                    Content = "R15 catalog emote will keep playing until Unweld.",
+                    Duration = 2
+                })
+            end
+        end
     end,
 })
 
@@ -3873,6 +4118,79 @@ OthersTab:CreateButton({
             Content = "Unwelds complete.",
             Duration = 2
         })
+    end,
+})
+
+-- Custom Roblox catalog emote runner (R15 avatar emotes).
+local CatalogEmoteID = ""
+
+OthersTab:CreateInput({
+    Name = "Catalog Emote ID",
+    PlaceholderText = "Enter a Roblox emote catalog ID",
+    RemoveTextAfterFocusLost = false,
+    Callback = function(Text)
+        CatalogEmoteID = tostring(Text or ""):match("^%s*(.-)%s*$")
+    end,
+})
+
+OthersTab:CreateButton({
+    Name = "Play Catalog Emote",
+    Callback = function()
+        local ID = tonumber(CatalogEmoteID)
+        if not ID or ID <= 0 or ID % 1 ~= 0 then
+            Rayfield:Notify({
+                Title = "Catalog Emote",
+                Content = "Enter a valid numeric catalog ID first.",
+                Duration = 3
+            })
+            return
+        end
+
+        local Character = LocalPlayer.Character
+        local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+        if not Humanoid then
+            Rayfield:Notify({
+                Title = "Catalog Emote",
+                Content = "Your character is not loaded yet.",
+                Duration = 3
+            })
+            return
+        end
+
+        if Humanoid.RigType ~= Enum.HumanoidRigType.R15 then
+            Rayfield:Notify({
+                Title = "Catalog Emote",
+                Content = "Roblox catalog emotes through PlayEmoteAsync require an R15 character.",
+                Duration = 4
+            })
+            return
+        end
+
+        local Played, Result = pcall(function()
+            local Description = Humanoid.HumanoidDescription
+            Description:AddEmote("CustomCatalogEmote", ID)
+            return Humanoid:PlayEmoteAsync("CustomCatalogEmote")
+        end)
+
+        if not Played then
+            Rayfield:Notify({
+                Title = "Catalog Emote",
+                Content = "Roblox could not play that emote: " .. tostring(Result),
+                Duration = 5
+            })
+        elseif Result == false then
+            Rayfield:Notify({
+                Title = "Catalog Emote",
+                Content = "Roblox did not start this ID. It may not be a supported avatar emote.",
+                Duration = 5
+            })
+        else
+            Rayfield:Notify({
+                Title = "Catalog Emote",
+                Content = "Emote request sent to Roblox.",
+                Duration = 3
+            })
+        end
     end,
 })
 
@@ -4055,16 +4373,7 @@ OthersTab:CreateButton({
             return
         end
 
-        local Distance = (Root.Position - TargetRoot.Position).Magnitude
-        local Duration = math.max(Distance / TweenSpeed, 0.1)
-
-        local Tween = TweenService:Create(
-            Root,
-            TweenInfo.new(Duration, Enum.EasingStyle.Linear),
-            {CFrame = TargetRoot.CFrame + Vector3.new(0, 3, 0)}
-        )
-
-        Tween:Play()
+        HubState.TweenToPosition(TargetRoot.Position + Vector3.new(0, 3, 0))
     end,
 })
 -- Walk To Player
@@ -4281,7 +4590,7 @@ OthersTab:CreateToggle({
 
 OthersTab:CreateSlider({
     Name = "Spin Speed",
-    Range = {1, 300},
+    Range = {1, 3000},
     Increment = 1,
     CurrentValue = 50,
     Callback = function(Value)
@@ -4416,6 +4725,7 @@ VisualsTab:CreateToggle({
         if Value then EnableTeamTracers() else DisableTeamTracers() end
     end
 })
+
 -- FOV Circle
 HubState.FOVCircle = nil
 HubState.FOVCircleGui = nil
@@ -5052,29 +5362,10 @@ HubState.StopFly = function()
     end
 end
 
+-- If any ProximityPrompt is currently visible, reserve Q/E for that prompt
+-- and ignore vertical flight input until the prompt is hidden.
 HubState.IsFlyKeyBlocked = function(KeyCode)
-    for _, Prompt in ipairs(workspace:GetDescendants()) do
-        if Prompt:IsA("ProximityPrompt")
-            and Prompt.Enabled
-            and Prompt.KeyboardKeyCode == KeyCode
-            and Prompt.MaxActivationDistance > 0 then
-
-            local Adornee = Prompt.Parent
-
-            if Adornee and Adornee:IsA("Attachment") then
-                Adornee = Adornee.Parent
-            end
-
-            if Adornee and Adornee:IsA("BasePart") then
-                local Root = GetCharacterRoot()
-                if Root and (Root.Position - Adornee.Position).Magnitude <= Prompt.MaxActivationDistance then
-                    return true
-                end
-            end
-        end
-    end
-
-    return false
+    return next(FlyShownPrompts) ~= nil
 end
 
 HubState.StartFly = function()
@@ -6557,7 +6848,7 @@ SettingsTab:CreateParagraph({
 
 SettingsTab:CreateParagraph({
     Title = "Version",
-    Content = "1.3.2"
+    Content = "1.3.3"
 })
 HubState.NotifyWelderCompatibility = function()
     local Missing = {}
@@ -6650,7 +6941,7 @@ HubState.NotifyExecutorCapabilities()
 HubState.NotifyWelderCompatibility()
 Rayfield:Notify({
     Title = "MOUSED hub",
-    Content = "Version 1.3.2 loaded successfully!",
+    Content = "Version 1.3.3 loaded successfully!",
     Duration = 3,
     Image = nil
 })
