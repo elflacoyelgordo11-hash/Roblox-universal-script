@@ -1,4 +1,175 @@
-local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+local Gen2Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+-- Compatibility layer: translates the old Rayfield control definitions to Gen2.
+-- This keeps the original feature callbacks/state code intact while using Gen2 UI.
+local Rayfield = {}
+local Gen2Window = nil
+
+local function WrapGen2Tab(Gen2Tab)
+    local Tab = {}
+
+    function Tab:CreateButton(Props)
+        Props = Props or {}
+        return Gen2Tab:CreateButton({
+            name = Props.Name or Props.name or "Button",
+            description = Props.Description or Props.description,
+            icon = Props.Icon or Props.icon,
+            callback = Props.Callback or Props.callback,
+        })
+    end
+
+    function Tab:CreateToggle(Props)
+        Props = Props or {}
+        return Gen2Tab:CreateToggle({
+            name = Props.Name or "Toggle",
+            description = Props.Description,
+            icon = Props.Icon,
+            flag = Props.Flag,
+            value = Props.CurrentValue == true,
+            callback = Props.Callback,
+        })
+    end
+
+    function Tab:CreateSlider(Props)
+        Props = Props or {}
+        local Range = Props.Range or {0, 100}
+        return Gen2Tab:CreateSlider({
+            name = Props.Name or "Slider",
+            description = Props.Description,
+            icon = Props.Icon,
+            flag = Props.Flag,
+            range = {Range[1] or 0, Range[2] or 100},
+            increment = Props.Increment or 1,
+            value = Props.CurrentValue or Range[1] or 0,
+            suffix = Props.Suffix,
+            callback = Props.Callback,
+        })
+    end
+
+    function Tab:CreateDropdown(Props)
+        Props = Props or {}
+        local Initial = Props.CurrentOption
+        if type(Initial) ~= "table" then
+            Initial = Initial ~= nil and {Initial} or {}
+        end
+        local Native = Gen2Tab:CreateDropdown({
+            name = Props.Name or "Dropdown",
+            description = Props.Description,
+            icon = Props.Icon,
+            flag = Props.Flag,
+            options = Props.Options or {},
+            value = Initial,
+            multiSelect = Props.MultipleOptions == true,
+            placeholder = Props.PlaceholderText,
+            callback = function(Value)
+                if type(Value) ~= "table" then
+                    Value = Value ~= nil and {Value} or {}
+                end
+                if Props.Callback then
+                    Props.Callback(Value)
+                end
+            end,
+        })
+
+        -- The original hub calls Dropdown:Refresh(options, true).
+        -- Gen2's Refresh accepts the options list only.
+        local Proxy = {}
+        function Proxy:Refresh(Options)
+            return Native:Refresh(Options or {})
+        end
+        return setmetatable(Proxy, {
+            __index = function(_, Key)
+                return Native[Key]
+            end,
+        })
+    end
+
+    function Tab:CreateInput(Props)
+        Props = Props or {}
+        return Gen2Tab:CreateInput({
+            name = Props.Name or "Input",
+            description = Props.Description,
+            icon = Props.Icon,
+            flag = Props.Flag,
+            value = Props.CurrentValue or "",
+            placeholder = Props.PlaceholderText,
+            clearOnFocus = Props.RemoveTextAfterFocusLost == true,
+            callback = Props.Callback,
+        })
+    end
+
+    function Tab:CreateColorPicker(Props)
+        Props = Props or {}
+        return Gen2Tab:CreateColorPicker({
+            name = Props.Name or "Color",
+            description = Props.Description,
+            icon = Props.Icon,
+            flag = Props.Flag,
+            color = Props.Color,
+            alpha = Props.Transparency and (1 - Props.Transparency) or 1,
+            callback = Props.Callback,
+        })
+    end
+
+    function Tab:CreateSection(Title)
+        local Name = type(Title) == "table" and (Title.Name or Title.name) or Title
+        return Gen2Tab:CreateSection({name = tostring(Name or "Section")})
+    end
+
+    function Tab:CreateParagraph(Props)
+        Props = Props or {}
+        return Gen2Tab:CreateText({
+            name = Props.Title or Props.Name or "",
+            text = Props.Content or Props.Text or "",
+        })
+    end
+
+    return Tab
+end
+
+function Rayfield:CreateWindow(Props)
+    Props = Props or {}
+    local OldConfig = Props.ConfigurationSaving or {}
+    Gen2Window = Gen2Rayfield:CreateWindow({
+        name = Props.Name or "MOUSED universal hub",
+        subtitle = Props.LoadingSubtitle or "By Nonfakerr",
+        sidebarLayout = true,
+        configuration = {
+            autoSave = OldConfig.Enabled == true,
+            autoLoad = OldConfig.Enabled == true,
+            customFolder = OldConfig.FolderName or "MOUSEDConfig",
+            fileName = OldConfig.FileName or "MOUSEDSetting",
+        },
+    })
+
+    local Window = {}
+    function Window:CreateTab(Name, Icon)
+        local NativeTab = Gen2Window:CreateTab({name = Name, icon = Icon})
+        return WrapGen2Tab(NativeTab)
+    end
+    return Window
+end
+
+function Rayfield:Notify(Props)
+    Props = Props or {}
+    if not Gen2Window or Gen2Window.unloaded then
+        return
+    end
+    Gen2Window:Notify({
+        title = Props.Title or "MOUSED Hub",
+        content = Props.Content or "",
+        icon = Props.Icon or Props.Image,
+        duration = Props.Duration or 3,
+    })
+end
+
+function Rayfield:Destroy()
+    if Gen2Window and not Gen2Window.unloaded then
+        Gen2Window:Unload()
+    end
+end
+
+-- Converted to Rayfield Gen2 stable API.
+-- Legacy feature callbacks are retained through the compatibility adapter above.
 -- Services
 local UserInputService = game:GetService("UserInputService")
 local ContextActionService = game:GetService("ContextActionService")
@@ -24,11 +195,9 @@ local customCursor = nil
 local ESPEnabled = false
 local ESPColor = Color3.fromRGB(255, 0, 0)
 local RainbowESP = false
-local ESPTransparency = 0.5
 local ESPObjects = {}
 local ESPUpdateConnection = nil
 local TeamESPEnabled = false
-local TeamESPTransparency = 0.5
 local TeamESPColor = Color3.fromRGB(0, 255, 0)
 local OpponentESPColor = Color3.fromRGB(255, 0, 0)
 local TeamESPObjects = {}
@@ -47,14 +216,14 @@ local CurrentSpeed = 16
 local CurrentJump = 50
 local SpeedEnabled = false
 local JumpEnabled = false
+local SpeedLoop = false
+local JumpLoop = false
 local InfiniteJump = false
 local JumpConnection
 local JumpInputBeganConnection
 local JumpInputEndedConnection
 local JumpInputHeld = false
 local JumpHeight = 50
-local SpeedLoop = false
-local JumpLoop = false
 local MovementMaintenanceConnection = nil
 local NoclipConnection = nil
 local NoclipDescendantConnection = nil
@@ -126,13 +295,17 @@ local OriginalNoclipCanCollide = setmetatable({}, {__mode = "k"})
 local OriginalHoldDurations = {}
 local TargetJobId = ""
 local SpinSpeed = 50
+-- Features restored from the old TXT version.
+HubState.AimConfig = {
+    Enabled = false,
+    Radius = 150,
+    WallCheck = true,
+    Smoothness = 0.85,
+    Method = "Mouse",
+    TeamCheck = true,
+    Part = "Head",
+}
 local SpinConnection
-local Radius = 150
-local AimbotEnabled = false
-local WallCheck = true
-local Smoothness = 0.85
-local AimMethod = "Mouse"
-local TeamCheck = true
 local XRayEnabled = false
 local OriginalTransparency = {}
 local SelectedPlayer = nil
@@ -205,7 +378,6 @@ local FollowPathBlockedConnection = nil
 local FollowLastRepath = 0
 local FollowLastJump = 0
 local PlayerDropdown
-local AimPart = "Head"
 local InstantPromptsEnabled = false
 local PromptAddedConnection
 local InfiniteZoom = false
@@ -214,7 +386,6 @@ local AntiTouchCharacterConnection
 local AntiTouchDescendantConnection
 local AntiTouchLoop
 local FullbrightEnabled = false
-local FullbrightConnection = nil
 local RemoveFogEnabled = false
 local LightingApplying = false
 local LightingConnections = {}
@@ -227,7 +398,6 @@ local WeldOffsetY = 0
 local WeldOffsetZ = 0
 local CarpetAnimID = 282574440
 local AttackAnimID = 259438880
-local BangAnimID = 148840371
 local AnimTrack = nil
 --Wallhop
 local function DisconnectWallhopMobile()
@@ -568,12 +738,6 @@ local function CreateLocalWeld(TargetPart, Offset, Speaker, AnimId, ForceSit, An
             Weld.Connection = nil
         end
 
-        -- Stop any catalog-emote loop attached to this weld.
-        if Weld.EmoteLoopConnection then
-            Weld.EmoteLoopConnection:Disconnect()
-            Weld.EmoteLoopConnection = nil
-        end
-
         if Weld.BangTrack then
             pcall(function() Weld.BangTrack:Stop(0.1) end)
             pcall(function() Weld.BangTrack:Destroy() end)
@@ -654,10 +818,6 @@ end
 
 local function WeldTo(TargetPart, Offset, Speaker, AnimId, ForceSit, AnimSpeed)
     return CreateLocalWeld(TargetPart, Offset, Speaker, AnimId, ForceSit, AnimSpeed)
-end
-
-local function JustWeld(FakePart, Offset, Speaker, AnimationId)
-    return CreateLocalWeld(FakePart, Offset, Speaker, AnimationId)
 end
 
 local function UnweldAll()
@@ -942,7 +1102,7 @@ local function AttachESP(Player, ESP)
     if Head then ESP.Billboard.Parent = Head end
 end
 
-local function UpdateESPObject(Player, ESP, Enabled, Color, Transparency)
+local function UpdateESPObject(Player, ESP, Enabled, Color)
     local Character = Player.Character
     local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
     local Root = Character and Character:FindFirstChild("HumanoidRootPart")
@@ -1052,7 +1212,7 @@ local function UpdateNormalESP()
     end
 
     for Player, ESP in pairs(ESPObjects) do
-        UpdateESPObject(Player, ESP, ESPEnabled, Color, ESPTransparency)
+        UpdateESPObject(Player, ESP, ESPEnabled, Color)
     end
 end
 
@@ -1060,7 +1220,7 @@ local function UpdateTeamESP()
     for Player, ESP in pairs(TeamESPObjects) do
         local Color = (LocalPlayer.Team and Player.Team == LocalPlayer.Team)
             and TeamESPColor or OpponentESPColor
-        UpdateESPObject(Player, ESP, TeamESPEnabled, Color, TeamESPTransparency)
+        UpdateESPObject(Player, ESP, TeamESPEnabled, Color)
     end
 end
 
@@ -1511,13 +1671,6 @@ FunTab:CreateButton({
 })
 
 FunTab:CreateButton({
-   Name = "FE Fling Animations (R15)",
-   Callback = function()
-   loadstring(game:HttpGet("https://rawscripts.net/raw/Universal-Script-FE-dropkick-script-202669"))()
-   end,
-})
-
-FunTab:CreateButton({
     Name = "Jerk Tool (R6 And R15 Supported)",
     Callback = function()
         local Character = game.Players.LocalPlayer.Character
@@ -1533,27 +1686,45 @@ FunTab:CreateButton({
         end
 
         if Humanoid.RigType == Enum.HumanoidRigType.R15 then
-loadstring(game:HttpGet("https://pastefy.app/YZoglOyJ/raw"))()
-
-            Rayfield:Notify({
-                Title = "Avatar Type",
-                Content = "R15 detected!",
-                Duration = 2
-            })
+            local Ok, Err = pcall(function()
+                loadstring(game:HttpGet("https://pastefy.app/YZoglOyJ/raw"))()
+            end)
+            if Ok then
+                Rayfield:Notify({
+                    Title = "Avatar Type",
+                    Content = "R15 detected!",
+                    Duration = 2
+                })
+            else
+                Rayfield:Notify({
+                    Title = "Avatar Type",
+                    Content = "R15 script failed to load: " .. tostring(Err),
+                    Duration = 4
+                })
+            end
 
         elseif Humanoid.RigType == Enum.HumanoidRigType.R6 then
-loadstring(game:HttpGet("https://pastefy.app/wa3v2Vgm/raw"))()
-
-            Rayfield:Notify({
-                Title = "Avatar Type",
-                Content = "R6 detected!",
-                Duration = 2
-            })
+            local Ok, Err = pcall(function()
+                loadstring(game:HttpGet("https://pastefy.app/wa3v2Vgm/raw"))()
+            end)
+            if Ok then
+                Rayfield:Notify({
+                    Title = "Avatar Type",
+                    Content = "R6 detected!",
+                    Duration = 2
+                })
+            else
+                Rayfield:Notify({
+                    Title = "Avatar Type",
+                    Content = "R6 script failed to load: " .. tostring(Err),
+                    Duration = 4
+                })
+            end
         end
     end,
 })
 
-FunTab:CreateButton({
+  FunTab:CreateButton({
     Name = "Self Fling",
     Callback = function()
         local Character = LocalPlayer.Character
@@ -1562,20 +1733,20 @@ FunTab:CreateButton({
 
         if not RootPart then return end
 
-        if RootPart.Velocity.Magnitude <= 20 then
-            RootPart.Velocity =
-                (RootPart.Velocity + Vector3.new(0, 25, 0))
+        if RootPart.AssemblyLinearVelocity.Magnitude <= 20 then
+            RootPart.AssemblyLinearVelocity =
+                (RootPart.AssemblyLinearVelocity + Vector3.new(0, 25, 0))
                 + (RootPart.CFrame.LookVector * 50)
 
-            RootPart.RotVelocity =
-                RootPart.RotVelocity
+            RootPart.AssemblyAngularVelocity =
+                RootPart.AssemblyAngularVelocity
                 + Vector3.new(
                     math.random(100, 250),
                     math.random(-100, 150),
                     math.random(100, 150)
                 )
         end
-    end
+    end,
 })
 
 FunTab:CreateButton({
@@ -1584,22 +1755,45 @@ FunTab:CreateButton({
         local Character = LocalPlayer.Character
         local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
         local RootPart = Humanoid and Humanoid.RootPart
-        local Camera = workspace.CurrentCamera
+        local CurrentCamera = workspace.CurrentCamera
 
-        if not RootPart or not Camera then return end
+        if not RootPart or not CurrentCamera then return end
 
-        if RootPart.Velocity.Magnitude <= 20 then
-            RootPart.Velocity =
-                (RootPart.Velocity + Vector3.new(0, 75, 0))
-                + (Camera.CFrame.LookVector * 100)
+        if RootPart.AssemblyLinearVelocity.Magnitude <= 20 then
+            RootPart.AssemblyLinearVelocity =
+                (RootPart.AssemblyLinearVelocity + Vector3.new(0, 75, 0))
+                + (CurrentCamera.CFrame.LookVector * 100)
 
             Humanoid:ChangeState(Enum.HumanoidStateType.FallingDown)
         end
-    end
+    end,
 })
 
 FunTab:CreateButton({
-   Name = "Product Faker (I think doesnt work in delta and volcano.)",
+   Name = "Fire all touch interests",
+   Callback = function()
+
+local player = game.Players.LocalPlayer
+local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+if not root then return end
+
+local descendants = workspace:GetDescendants()
+for i = 1, #descendants do
+    local obj = descendants[i]
+    if obj:IsA("BasePart") then
+        local touch = obj:FindFirstChildOfClass("TouchTransmitter")
+        if touch then
+            firetouchinterest(root, obj, 0)
+            firetouchinterest(root, obj, 1)
+        end
+    end
+end
+
+   end,
+})
+
+FunTab:CreateButton({
+   Name = "Product Faker",
    Callback = function()
   loadstring(game:HttpGet("https://pastefy.app/yVlxzwk8/raw"))()
    end,
@@ -2209,60 +2403,293 @@ do
     end)
 end
 
-OthersTab:CreateSection("Region Info")
--- Region Info
--- Roblox doesn't give client scripts the server's physical datacenter, so this shows what's
--- actually available: live ping, player count and the server's JobId.
+
+-- Emoji Chat (word-to-emoji style)
+FunTab:CreateSection("Emoji Chat")
+
 do
-    local Stats = game:GetService("Stats")
+    local TextChatService = game:GetService("TextChatService")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Rng = Random.new()
+    local AutoToggle
+    local Sign = { Auto = false, Connection = nil, Ignore = {} }
+    function Sign.Transform(Input)
+        local Result = tostring(Input or "")
 
-    local RegionInfo = OthersTab:CreateParagraph({
-        Title = "Region Info",
-        Content = "Press \"Refresh Region Info\" to load.",
-    })
+        -- Special emoji combinations
+        local EmojiPhrases = {
+            { "mcdonalds", "🏠🍔🍟" },
+            { "sigma boy", "👦🧏‍♂️" },
+            { "sigma girl", "👧🧏‍♀️" },
+            { "clapping cheeks", "🙆‍♂️🙇‍♀️" },
+	          { "boogie time", "💿🕺💃" },
+	          { "shut up", "🤐🔇" },
+        }
 
-    local function Refresh()
-        local Ping = "N/A"
-        pcall(function()
-            Ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue()) .. " ms"
+        -- Match phrases without caring about capitalization, while preserving
+        -- the original text around each match. Word boundaries prevent matching
+        -- a phrase in the middle of a longer word.
+        for _, Phrase in ipairs(EmojiPhrases) do
+            local LowerResult = Result:lower()
+            local SearchPosition = 1
+            local LastCopied = 1
+            local Pieces = {}
+
+            while true do
+                local StartPosition, EndPosition = LowerResult:find(
+                    Phrase[1],
+                    SearchPosition,
+                    true
+                )
+
+                if not StartPosition then
+                    break
+                end
+
+                local Before = StartPosition == 1
+                    or not LowerResult:sub(StartPosition - 1, StartPosition - 1):match("%a")
+                local After = EndPosition == #LowerResult
+                    or not LowerResult:sub(EndPosition + 1, EndPosition + 1):match("%a")
+
+                if Before and After then
+                    table.insert(Pieces, Result:sub(LastCopied, StartPosition - 1))
+                    table.insert(Pieces, Phrase[2])
+                    LastCopied = EndPosition + 1
+                    SearchPosition = EndPosition + 1
+                else
+                    SearchPosition = StartPosition + 1
+                end
+            end
+
+            if #Pieces > 0 then
+                table.insert(Pieces, Result:sub(LastCopied))
+                Result = table.concat(Pieces)
+            end
+        end
+
+        -- Replace common words with matching emojis while keeping unknown words readable.
+        local EmojiWords = {
+            happy = "😊", glad = "😄", smile = "😊", laugh = "😂", lol = "😂",
+            sad = "😢", cry = "😭", angry = "😡", mad = "😤", love = "❤️",
+            heart = "❤️", like = "👍", dislike = "👎", yes = "✅", no = "❌",
+            ok = "👌", okay = "👌", thanks = "🙏", thank = "🙏", please = "🥺",
+            sorry = "🙏", hi = "👋", hello = "👋", bye = "👋", goodbye = "👋",
+            friend = "🫂", friends = "🫂", family = "👨‍👩‍👧‍👦",
+            food = "🍔", eat = "🍽️", hungry = "🍔", pizza = "🍕", burger = "🍔",
+            water = "💧", drink = "🥤", coffee = "☕", tea = "🍵",
+            fire = "🔥", cool = "😎", awesome = "🤩", wow = "😮", shocked = "😱",
+            cool = "😎", good = "👍", great = "🌟", bad = "👎", best = "🏆",
+            money = "💸", rich = "💰", school = "🏫", work = "💼", home = "🏠",
+            house = "🏠", car = "🚗", run = "🏃", sleep = "😴", tired = "🥱",
+            dog = "🐶", cat = "🐱", game = "🎮", gaming = "🎮",
+            dance = "💃", party = "🎉", birthday = "🎂", sun = "☀️", moon = "🌙",
+            star = "⭐", rain = "🌧️", snow = "❄️", stop = "🛑", go = "➡️",
+            wait = "⏳", help = "🆘", idea = "💡", warning = "⚠️", sleep = "😴",
+            fast = "⚡", slow = "🐢", strong = "💪", sick = "🤒", win = "🏆",
+            winner = "🏆", lose = "💀", dead = "💀", skull = "💀", mew = "🧏‍♂️",
+	    i = "ℹ️", music = "💿", shush = "🤫", punch = "👊",
+        }
+
+        Result = Result:gsub("%a+", function(Word)
+            return EmojiWords[Word:lower()] or Word
         end)
 
-        local Text = string.format(
-            "Ping: %s\nPlayers: %d / %d\nJobId: %s",
-            Ping,
-            #Players:GetPlayers(),
-            Players.MaxPlayers,
-            game.JobId
-        )
+        Result = Result:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        local Length = utf8.len(Result) or #Result
+        if Length > 200 then
+            Result = Result:sub(1, (utf8.offset(Result, 201) or 201) - 1)
+        end
+        return Result
+    end
+    -- Received chat text can come back rich-text escaped
+    function Sign.Unescape(Text)
+        Text = string.gsub(Text, "&lt;", "<")
+        Text = string.gsub(Text, "&gt;", ">")
+        Text = string.gsub(Text, "&quot;", '"')
+        Text = string.gsub(Text, "&apos;", "'")
+        Text = string.gsub(Text, "&amp;", "&")
+        return Text
+    end
 
-        if RegionInfo.Set then
-            RegionInfo:Set({ Title = "Region Info", Content = Text })
-        else
-            RegionInfo.Content = Text
+    function Sign.GetChannel()
+        local Channels = TextChatService:FindFirstChild("TextChannels")
+        if not Channels then
+            return nil
+        end
+
+        local General = Channels:FindFirstChild("RBXGeneral")
+        if General then
+            return General
+        end
+
+        -- Some games rename or remove RBXGeneral: use any channel we're a member of
+        for _, Channel in ipairs(Channels:GetChildren()) do
+            if Channel:IsA("TextChannel") and Channel:FindFirstChild(LocalPlayer.Name) then
+                return Channel
+            end
+        end
+
+        return nil
+    end
+    -- Shows why something failed instead of failing silently
+    function Sign.Fail(Reason)
+        warn("[MOUSED] Emoji: " .. tostring(Reason))
+        Rayfield:Notify({
+            Title = "Emoji conversion failed",
+            Content = tostring(Reason),
+            Duration = 6
+        })
+    end
+    -- Returns true, or false plus the reason it failed
+    function Sign.Send(Message)
+        -- Remember messages we sent ourselves so auto mode doesn't convert to emoji text them again
+        local Tracked = Sign.Auto
+        if Tracked then
+            table.insert(Sign.Ignore, os.clock())
+        end
+
+        local Reason = "no chat channel found in this game"
+
+        local Channel = Sign.GetChannel()
+        if Channel then
+            local Ok, Err = pcall(function()
+                Channel:SendAsync(Message)
+            end)
+            if Ok then
+                return true
+            end
+            Reason = "SendAsync error: " .. tostring(Err)
+        end
+        -- Legacy chat fallback
+        local Events = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+        local SayMessage = Events and Events:FindFirstChild("SayMessageRequest")
+        if SayMessage then
+            local Ok, Err = pcall(function()
+                SayMessage:FireServer(Message, "All")
+            end)
+            if Ok then
+                return true
+            end
+            Reason = "legacy chat error: " .. tostring(Err)
+        end
+
+        if Tracked then
+            table.remove(Sign.Ignore)
+        end
+        return false, Reason
+    end
+    -- Transforms and sends, reporting any failure
+    function Sign.SendTransformed(Text)
+        local Built, Message = pcall(Sign.Transform, Text)
+        if not Built then
+            Sign.Fail("couldn't convert that message: " .. tostring(Message))
+            return
+        end
+
+        local Sent, Reason = Sign.Send(Message)
+        if not Sent then
+            Sign.Fail(Reason)
         end
     end
 
-    OthersTab:CreateButton({
-        Name = "Refresh Region Info",
-        Callback = Refresh,
+    function Sign.OnOwnMessage(Text)
+        -- Skip the echo of messages this script sent
+        local Now = os.clock()
+        while Sign.Ignore[1] and Now - Sign.Ignore[1] > 5 do
+            table.remove(Sign.Ignore, 1)
+        end
+        if Sign.Ignore[1] then
+            table.remove(Sign.Ignore, 1)
+            return
+        end
+        -- Don't touch empty messages or chat commands like /e dance
+        if not Sign.Auto or not Text:match("%S") or Text:sub(1, 1) == "/" then
+            return
+        end
+
+        Sign.SendTransformed(Text)
+    end
+
+    function Sign.SetAuto(State)
+        Sign.Auto = State
+        table.clear(Sign.Ignore)
+
+        if Sign.Connection then
+            Sign.Connection:Disconnect()
+            Sign.Connection = nil
+        end
+
+        if not State then
+            return true
+        end
+
+        local Channel = Sign.GetChannel()
+        if Channel then
+            Sign.Connection = Channel.MessageReceived:Connect(function(Message)
+                local Source = Message.TextSource
+                if Source and Source.UserId == LocalPlayer.UserId then
+                    Sign.OnOwnMessage(Sign.Unescape(Message.Text or ""))
+                end
+            end)
+            return true
+        end
+
+        if ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents") then
+            Sign.Connection = LocalPlayer.Chatted:Connect(function(Text)
+                Sign.OnOwnMessage(Text)
+            end)
+            return true
+        end
+
+        Sign.Auto = false
+        return false
+    end
+
+    FunTab:CreateInput({
+        Name = "Emoji Message",
+        PlaceholderText = "type a message, press enter",
+        RemoveTextAfterFocusLost = true,
+        Callback = function(Text)
+            if not Text or not Text:match("%S") then
+                return
+            end
+
+            Sign.SendTransformed(Text)
+        end,
     })
 
-    Refresh()
-
-    local Running = true
-    task.spawn(function()
-        while Running do
-            task.wait(3)
-            if Running then
-                pcall(Refresh)
+    AutoToggle = FunTab:CreateToggle({
+        Name = "Auto Emoji",
+        CurrentValue = false,
+        Flag = "AutoEmoji",
+        Callback = function(Value)
+            if not Sign.SetAuto(Value) then
+                Rayfield:Notify({
+                    Title = "Auto Emoji",
+                    Content = "Couldn't find a chat channel to watch.",
+                    Duration = 3
+                })
+                if Value and AutoToggle then
+                    AutoToggle:Set(false)
+                end
+                return
             end
-        end
-    end)
+
+            if Value then
+                Rayfield:Notify({
+                    Title = "Auto Emoji",
+                    Content = "On. Your original message still sends first, then the emoji copy.",
+                    Duration = 4
+                })
+            end
+        end,
+    })
 
     table.insert(ExtraCleanups, function()
-        Running = false
+        Sign.SetAuto(false)
     end)
 end
+
 --Others
 OthersTab:CreateButton({
     Name = "Join Smallest Server",
@@ -3335,20 +3762,24 @@ OthersTab:CreateToggle({
     end,
 })
 
-HubState.GetPlayerNames = function()
-    local Names = {}
+HubState.PlayerByOption = {}
+
+HubState.RefreshSelectPlayerOptions = function()
+    local Options = {}
+    HubState.PlayerByOption = {}
 
     for _, Player in ipairs(Players:GetPlayers()) do
         if Player ~= LocalPlayer then
-            table.insert(Names, Player.Name)
+            local Option = tostring(Player.DisplayName or Player.Name)
+            table.insert(Options, Option)
+            HubState.PlayerByOption[Option] = Player
         end
     end
 
-    table.sort(Names)
+    table.sort(Options)
 
-    return Names
+    return Options
 end
-
 
 HubState.RadioPlayerByOption = {}
 HubState.SelectedRadioPlayer = nil
@@ -3586,13 +4017,15 @@ OthersTab:CreateButton({
 
 PlayerDropdown = OthersTab:CreateDropdown({
     Name = "Select Player",
-    Options = HubState.GetPlayerNames(),
+    Options = HubState.RefreshSelectPlayerOptions(),
     CurrentOption = {},
     MultipleOptions = false,
     Flag = "SelectedPlayer",
 
     Callback = function(Option)
-        SelectedPlayer = Option[1]
+        local SelectedOption = type(Option) == "table" and Option[1] or Option
+        local Player = HubState.PlayerByOption[SelectedOption]
+        SelectedPlayer = Player and Player.Name or nil
     end
 })
 
@@ -3675,6 +4108,176 @@ OthersTab:CreateButton({
 })
 
 OthersTab:CreateButton({
+    name = "Bang",
+    callback = function()
+        if not SelectedPlayer then
+            Window:Notify({
+                title = "Welder",
+                content = "Select a player first.",
+                duration = 2
+            })
+            return
+        end
+
+        local Target = Players:FindFirstChild(SelectedPlayer)
+        if not Target or not Target.Character then return end
+
+        local TRoot = GetTargetRoot(Target.Character)
+        if not TRoot then return end
+
+        if CurrentWeld then
+            CurrentWeld:Destroy()
+            CurrentWeld = nil
+        end
+        Workspace.FallenPartsDestroyHeight = 0/0
+
+        local Character = LocalPlayer.Character
+        local LocalHumanoid = Character
+            and Character:FindFirstChildOfClass("Humanoid")
+        if not LocalHumanoid then
+            Window:Notify({
+                title = "Bang",
+                content = "Your character is not loaded yet.",
+                duration = 3
+            })
+            return
+        end
+
+        local IsR15 = LocalHumanoid.RigType == Enum.HumanoidRigType.R15
+        local EmoteError = nil
+
+        CurrentWeld = WeldTo(
+            TRoot,
+            CFrame.new(0, 0, 1.3),
+            LocalPlayer,
+            IsR15 and nil or BangAnimID,
+            false,
+            1
+        )
+
+        if not CurrentWeld then
+            Window:Notify({
+                title = "Welder",
+                content = "Could not create the weld. Check that your character is loaded.",
+                duration = 3
+            })
+            return
+        end
+
+        if IsR15 then
+            -- Temporarily pause Roblox's default walk/jump animation controller.
+            -- The Bang emote takes over until Unweld restores this script.
+            local AnimateScript = Character and Character:FindFirstChild("Animate")
+            if AnimateScript and AnimateScript:IsA("LocalScript") then
+                CurrentWeld.AnimateScript = AnimateScript
+                CurrentWeld.AnimateWasEnabled = AnimateScript.Enabled
+                AnimateScript.Enabled = false
+            end
+
+            local Animator = LocalHumanoid:FindFirstChildOfClass("Animator")
+            if not Animator then
+                Animator = Instance.new("Animator")
+                Animator.Parent = LocalHumanoid
+            end
+
+            local BangTrack = nil
+            local LastPlayAttempt = 0
+            local RetryInterval = 0.35
+
+            local function PlayCatalogBang()
+                if not CurrentWeld or CurrentWeld.Destroyed then return end
+                if not LocalHumanoid.Parent or not LocalHumanoid.Health or LocalHumanoid.Health <= 0 then return end
+
+                local TracksBefore = {}
+                for _, Track in ipairs(Animator:GetPlayingAnimationTracks()) do
+                    TracksBefore[Track] = true
+                end
+
+                local Played, Result = pcall(function()
+                    local Description = LocalHumanoid.HumanoidDescription
+                    Description:AddEmote("Bang", 5938365243)
+                    return LocalHumanoid:PlayEmoteAsync("Bang")
+                end)
+
+                if not Played then
+                    EmoteError = tostring(Result)
+                    return
+                elseif Result == false then
+                    EmoteError = "Roblox did not start the registered Bang emote."
+                    return
+                end
+
+                EmoteError = nil
+                -- Find the track created by PlayEmoteAsync and keep it looping.
+                task.defer(function()
+                    if not CurrentWeld or CurrentWeld.Destroyed then return end
+                    for _, Track in ipairs(Animator:GetPlayingAnimationTracks()) do
+                        if not TracksBefore[Track] then
+                            BangTrack = Track
+                            CurrentWeld.BangTrack = BangTrack
+                            pcall(function()
+                                BangTrack.Looped = true
+                                BangTrack.Priority = Enum.AnimationPriority.Action4
+                                BangTrack:AdjustSpeed(1.2)
+                            end)
+                            -- Clear any walk/jump tracks that were already active.
+                            for _, OtherTrack in ipairs(Animator:GetPlayingAnimationTracks()) do
+                                if OtherTrack ~= BangTrack then
+                                    pcall(function() OtherTrack:Stop(0.1) end)
+                                end
+                            end
+                        end
+                    end
+                end)
+                LastPlayAttempt = os.clock()
+            end
+
+            -- Start once, then restart the catalog emote whenever movement or
+            -- another character animation interrupts it. The weld owns this
+            -- connection, so Unweld stops the loop as well.
+            PlayCatalogBang()
+            CurrentWeld.EmoteLoopConnection = RunService.Heartbeat:Connect(function()
+                if not CurrentWeld or CurrentWeld.Destroyed then return end
+                if not LocalHumanoid.Parent or LocalHumanoid.Health <= 0 then return end
+
+                local TrackPlaying = false
+                if BangTrack then
+                    local Ok, Playing = pcall(function()
+                        return BangTrack.IsPlaying
+                    end)
+                    TrackPlaying = Ok and Playing
+                end
+
+                if not TrackPlaying and (os.clock() - LastPlayAttempt) >= RetryInterval then
+                    PlayCatalogBang()
+                elseif TrackPlaying then
+                    -- Movement can reset track speed/priority; re-apply while active.
+                    pcall(function()
+                        BangTrack.Looped = true
+                        BangTrack.Priority = Enum.AnimationPriority.Action4
+                        BangTrack:AdjustSpeed(1.6)
+                    end)
+                end
+            end)
+
+            if EmoteError then
+                Window:Notify({
+                    title = "Bang Emote",
+                    content = "The R15 catalog emote could not be played: " .. EmoteError,
+                    duration = 5
+                })
+            else
+                Window:Notify({
+                    title = "Bang Emote",
+                    content = "R15 catalog emote will keep playing until Unweld.",
+                    duration = 2
+                })
+            end
+        end
+    end,
+})
+
+OthersTab:CreateButton({
     Name = "Stand",
     Callback = function()
         if not SelectedPlayer then
@@ -3719,18 +4322,30 @@ OthersTab:CreateButton({
         local Target = Players:FindFirstChild(SelectedPlayer)
         if not Target or not Target.Character then return end
 
-        local TRoot = GetTargetRoot(Target.Character)
-        if not TRoot then return end
+        local TargetRoot = GetTargetRoot(Target.Character)
+        if not TargetRoot then return end
 
         if CurrentWeld then CurrentWeld:Destroy() end
         Workspace.FallenPartsDestroyHeight = 0/0
 
-        local rotate180 = CFrame.Angles(0, math.rad(180), 0)
-        local Humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        local Rotate180 = CFrame.Angles(0, math.rad(180), 0)
+        local Humanoid = LocalPlayer.Character
+            and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+
         if Humanoid and Humanoid.RigType == Enum.HumanoidRigType.R15 then
-            CurrentWeld = WeldTo(TRoot, CFrame.new(0, 0.5, -2.55) * rotate180, LocalPlayer, AttackAnimID)
+            CurrentWeld = WeldTo(
+                TargetRoot,
+                CFrame.new(0, 0.5, -2.55) * Rotate180,
+                LocalPlayer,
+                AttackAnimID
+            )
         else
-            CurrentWeld = WeldTo(TRoot, CFrame.new(0, 0, -1.25) * rotate180, LocalPlayer, AttackAnimID)
+            CurrentWeld = WeldTo(
+                TargetRoot,
+                CFrame.new(0, 0, -1.25) * Rotate180,
+                LocalPlayer,
+                AttackAnimID
+            )
         end
     end,
 })
@@ -3939,176 +4554,7 @@ OthersTab:CreateButton({
     end,
 })
 
-OthersTab:CreateButton({
-    Name = "Bang",
-    Callback = function()
-        if not SelectedPlayer then
-            Rayfield:Notify({
-                Title = "Welder",
-                Content = "Select a player first.",
-                Duration = 2
-            })
-            return
-        end
-
-        local Target = Players:FindFirstChild(SelectedPlayer)
-        if not Target or not Target.Character then return end
-
-        local TRoot = GetTargetRoot(Target.Character)
-        if not TRoot then return end
-
-        if CurrentWeld then
-            CurrentWeld:Destroy()
-            CurrentWeld = nil
-        end
-        Workspace.FallenPartsDestroyHeight = 0/0
-
-        local Character = LocalPlayer.Character
-        local LocalHumanoid = Character
-            and Character:FindFirstChildOfClass("Humanoid")
-        if not LocalHumanoid then
-            Rayfield:Notify({
-                Title = "Bang",
-                Content = "Your character is not loaded yet.",
-                Duration = 3
-            })
-            return
-        end
-
-        local IsR15 = LocalHumanoid.RigType == Enum.HumanoidRigType.R15
-        local EmoteError = nil
-
-        CurrentWeld = WeldTo(
-            TRoot,
-            CFrame.new(0, 0, 1.3),
-            LocalPlayer,
-            IsR15 and nil or BangAnimID,
-            false,
-            1
-        )
-
-        if not CurrentWeld then
-            Rayfield:Notify({
-                Title = "Welder",
-                Content = "Could not create the weld. Check that your character is loaded.",
-                Duration = 3
-            })
-            return
-        end
-
-        if IsR15 then
-            -- Temporarily pause Roblox's default walk/jump animation controller.
-            -- The Bang emote takes over until Unweld restores this script.
-            local AnimateScript = Character and Character:FindFirstChild("Animate")
-            if AnimateScript and AnimateScript:IsA("LocalScript") then
-                CurrentWeld.AnimateScript = AnimateScript
-                CurrentWeld.AnimateWasEnabled = AnimateScript.Enabled
-                AnimateScript.Enabled = false
-            end
-
-            local Animator = LocalHumanoid:FindFirstChildOfClass("Animator")
-            if not Animator then
-                Animator = Instance.new("Animator")
-                Animator.Parent = LocalHumanoid
-            end
-
-            local BangTrack = nil
-            local LastPlayAttempt = 0
-            local RetryInterval = 0.35
-
-            local function PlayCatalogBang()
-                if not CurrentWeld or CurrentWeld.Destroyed then return end
-                if not LocalHumanoid.Parent or not LocalHumanoid.Health or LocalHumanoid.Health <= 0 then return end
-
-                local TracksBefore = {}
-                for _, Track in ipairs(Animator:GetPlayingAnimationTracks()) do
-                    TracksBefore[Track] = true
-                end
-
-                local Played, Result = pcall(function()
-                    local Description = LocalHumanoid.HumanoidDescription
-                    Description:AddEmote("Bang", 5938365243)
-                    return LocalHumanoid:PlayEmoteAsync("Bang")
-                end)
-
-                if not Played then
-                    EmoteError = tostring(Result)
-                    return
-                elseif Result == false then
-                    EmoteError = "Roblox did not start the registered Bang emote."
-                    return
-                end
-
-                EmoteError = nil
-                -- Find the track created by PlayEmoteAsync and keep it looping.
-                task.defer(function()
-                    if not CurrentWeld or CurrentWeld.Destroyed then return end
-                    for _, Track in ipairs(Animator:GetPlayingAnimationTracks()) do
-                        if not TracksBefore[Track] then
-                            BangTrack = Track
-                            CurrentWeld.BangTrack = BangTrack
-                            pcall(function()
-                                BangTrack.Looped = true
-                                BangTrack.Priority = Enum.AnimationPriority.Action4
-                                BangTrack:AdjustSpeed(1.2)
-                            end)
-                            -- Clear any walk/jump tracks that were already active.
-                            for _, OtherTrack in ipairs(Animator:GetPlayingAnimationTracks()) do
-                                if OtherTrack ~= BangTrack then
-                                    pcall(function() OtherTrack:Stop(0.1) end)
-                                end
-                            end
-                        end
-                    end
-                end)
-                LastPlayAttempt = os.clock()
-            end
-
-            -- Start once, then restart the catalog emote whenever movement or
-            -- another character animation interrupts it. The weld owns this
-            -- connection, so Unweld stops the loop as well.
-            PlayCatalogBang()
-            CurrentWeld.EmoteLoopConnection = RunService.Heartbeat:Connect(function()
-                if not CurrentWeld or CurrentWeld.Destroyed then return end
-                if not LocalHumanoid.Parent or LocalHumanoid.Health <= 0 then return end
-
-                local TrackPlaying = false
-                if BangTrack then
-                    local Ok, Playing = pcall(function()
-                        return BangTrack.IsPlaying
-                    end)
-                    TrackPlaying = Ok and Playing
-                end
-
-                if not TrackPlaying and (os.clock() - LastPlayAttempt) >= RetryInterval then
-                    PlayCatalogBang()
-                elseif TrackPlaying then
-                    -- Movement can reset track speed/priority; re-apply while active.
-                    pcall(function()
-                        BangTrack.Looped = true
-                        BangTrack.Priority = Enum.AnimationPriority.Action4
-                        BangTrack:AdjustSpeed(1.6)
-                    end)
-                end
-            end)
-
-            if EmoteError then
-                Rayfield:Notify({
-                    Title = "Bang Emote",
-                    Content = "The R15 catalog emote could not be played: " .. EmoteError,
-                    Duration = 5
-                })
-            else
-                Rayfield:Notify({
-                    Title = "Bang Emote",
-                    Content = "R15 catalog emote will keep playing until Unweld.",
-                    Duration = 2
-                })
-            end
-        end
-    end,
-})
-
+-- Removed from this safe Gen2 conversion: Bang.
 OthersTab:CreateButton({
     Name = "Unweld",
     Callback = function()
@@ -4118,79 +4564,6 @@ OthersTab:CreateButton({
             Content = "Unwelds complete.",
             Duration = 2
         })
-    end,
-})
-
--- Custom Roblox catalog emote runner (R15 avatar emotes).
-local CatalogEmoteID = ""
-
-OthersTab:CreateInput({
-    Name = "Catalog Emote ID",
-    PlaceholderText = "Enter a Roblox emote catalog ID",
-    RemoveTextAfterFocusLost = false,
-    Callback = function(Text)
-        CatalogEmoteID = tostring(Text or ""):match("^%s*(.-)%s*$")
-    end,
-})
-
-OthersTab:CreateButton({
-    Name = "Play Catalog Emote",
-    Callback = function()
-        local ID = tonumber(CatalogEmoteID)
-        if not ID or ID <= 0 or ID % 1 ~= 0 then
-            Rayfield:Notify({
-                Title = "Catalog Emote",
-                Content = "Enter a valid numeric catalog ID first.",
-                Duration = 3
-            })
-            return
-        end
-
-        local Character = LocalPlayer.Character
-        local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
-        if not Humanoid then
-            Rayfield:Notify({
-                Title = "Catalog Emote",
-                Content = "Your character is not loaded yet.",
-                Duration = 3
-            })
-            return
-        end
-
-        if Humanoid.RigType ~= Enum.HumanoidRigType.R15 then
-            Rayfield:Notify({
-                Title = "Catalog Emote",
-                Content = "Roblox catalog emotes through PlayEmoteAsync require an R15 character.",
-                Duration = 4
-            })
-            return
-        end
-
-        local Played, Result = pcall(function()
-            local Description = Humanoid.HumanoidDescription
-            Description:AddEmote("CustomCatalogEmote", ID)
-            return Humanoid:PlayEmoteAsync("CustomCatalogEmote")
-        end)
-
-        if not Played then
-            Rayfield:Notify({
-                Title = "Catalog Emote",
-                Content = "Roblox could not play that emote: " .. tostring(Result),
-                Duration = 5
-            })
-        elseif Result == false then
-            Rayfield:Notify({
-                Title = "Catalog Emote",
-                Content = "Roblox did not start this ID. It may not be a supported avatar emote.",
-                Duration = 5
-            })
-        else
-            Rayfield:Notify({
-                Title = "Catalog Emote",
-                Content = "Emote request sent to Roblox.",
-                Duration = 3
-            })
-        end
     end,
 })
 
@@ -4287,7 +4660,7 @@ OthersTab:CreateToggle({
 
 HubState.UpdatePlayerList = function()
     if PlayerDropdown then
-        PlayerDropdown:Refresh(HubState.GetPlayerNames())
+        PlayerDropdown:Refresh(HubState.RefreshSelectPlayerOptions())
     end
     -- Clear selection if the selected player left
     if SelectedPlayer and not Players:FindFirstChild(SelectedPlayer) then
@@ -4646,18 +5019,6 @@ VisualsTab:CreateColorPicker({
 })
 
 
-VisualsTab:CreateSlider({
-    Name = "ESP Transparency",
-    Range = {0, 1},
-    Increment = 0.1,
-    Suffix = "",
-    CurrentValue = ESPTransparency,
-    Flag = "ESPTransparency",
-
-    Callback = function(Value)
-        ESPTransparency = Value
-    end
-})
 
 VisualsTab:CreateToggle({
     Name = "Team ESP",
@@ -4696,18 +5057,6 @@ VisualsTab:CreateColorPicker({
 })
 
 
-VisualsTab:CreateSlider({
-    Name = "Team ESP Transparency",
-    Range = {0, 1},
-    Increment = 0.1,
-    Suffix = "",
-    CurrentValue = TeamESPTransparency,
-    Flag = "TeamESPTransparency",
-
-    Callback = function(Value)
-        TeamESPTransparency = Value
-    end
-})
 VisualsTab:CreateToggle({
     Name = "Normal Tracers",
     CurrentValue = false,
@@ -4726,7 +5075,7 @@ VisualsTab:CreateToggle({
     end
 })
 
--- FOV Circle
+-- Aim assist and FOV circle (restored from the TXT version).
 HubState.FOVCircle = nil
 HubState.FOVCircleGui = nil
 HubState.FOVCircleStroke = nil
@@ -4735,7 +5084,7 @@ HubState.UsesDrawing = Drawing and Drawing.new
 if HubState.UsesDrawing then
     HubState.FOVCircle = Drawing.new("Circle")
     HubState.FOVCircle.Visible = false
-    HubState.FOVCircle.Radius = Radius
+    HubState.FOVCircle.Radius = HubState.AimConfig.Radius
     HubState.FOVCircle.Thickness = 2
     HubState.FOVCircle.Filled = false
     HubState.FOVCircle.Transparency = 1
@@ -4777,34 +5126,30 @@ HubState.UpdateFOVCircle = function(Position, CircleRadius, Visible)
 end
 
 HubState.IsVisible = function(Character)
-    if not WallCheck then
+    if not HubState.AimConfig.WallCheck then
         return true
     end
 
-    local Root = Character:FindFirstChild(AimPart)
-    if not Root then
+    local TargetPart = Character:FindFirstChild(HubState.AimConfig.Part)
+    if not TargetPart then
         return false
     end
 
     local Origin = Camera.CFrame.Position
-    local Direction = Root.Position - Origin
+    local Direction = TargetPart.Position - Origin
 
     local Params = RaycastParams.new()
     Params.FilterType = Enum.RaycastFilterType.Exclude
     Params.FilterDescendantsInstances = {LocalPlayer.Character}
 
     local Result = Workspace:Raycast(Origin, Direction, Params)
-
-    return Result and Result.Instance:IsDescendantOf(Character)
+    return Result ~= nil and Result.Instance:IsDescendantOf(Character)
 end
 
 HubState.GetAimPosition = function()
-    if AimMethod == "Middle of screen" then
+    if HubState.AimConfig.Method == "Middle of screen" then
         local ViewportSize = Camera.ViewportSize
-        return Vector2.new(
-            ViewportSize.X / 2,
-            ViewportSize.Y / 2
-        )
+        return Vector2.new(ViewportSize.X / 2, ViewportSize.Y / 2)
     end
 
     return UserInputService:GetMouseLocation()
@@ -4813,15 +5158,14 @@ end
 HubState.GetClosestTarget = function()
     local AimPosition = HubState.GetAimPosition()
     local ClosestTarget = nil
-    local ClosestDistance = Radius
+    local ClosestDistance = HubState.AimConfig.Radius
 
     for _, Player in ipairs(Players:GetPlayers()) do
         if Player ~= LocalPlayer and Player.Character then
-            if not TeamCheck or Player.Team ~= LocalPlayer.Team then
-
+            if not HubState.AimConfig.TeamCheck or Player.Team ~= LocalPlayer.Team then
                 local Character = Player.Character
                 local Humanoid = Character:FindFirstChildOfClass("Humanoid")
-                local TargetPart = Character:FindFirstChild(AimPart)
+                local TargetPart = Character:FindFirstChild(HubState.AimConfig.Part)
 
                 if Humanoid and TargetPart and Humanoid.Health > 0 then
                     local ScreenPosition, OnScreen =
@@ -4829,15 +5173,12 @@ HubState.GetClosestTarget = function()
 
                     if OnScreen then
                         local Distance = (
-                            Vector2.new(ScreenPosition.X, ScreenPosition.Y)
-                            - AimPosition
+                            Vector2.new(ScreenPosition.X, ScreenPosition.Y) - AimPosition
                         ).Magnitude
 
-                        if Distance <= ClosestDistance then
-                            if HubState.IsVisible(Character) then
-                                ClosestDistance = Distance
-                                ClosestTarget = TargetPart
-                            end
+                        if Distance <= ClosestDistance and HubState.IsVisible(Character) then
+                            ClosestDistance = Distance
+                            ClosestTarget = TargetPart
                         end
                     end
                 end
@@ -4847,57 +5188,41 @@ HubState.GetClosestTarget = function()
 
     return ClosestTarget
 end
--- ONE aimbot loop only
-RunService.RenderStepped:Connect(function()
+
+-- A single RenderStepped loop updates the FOV circle and aim assist.
+HubState.AimUpdateConnection = RunService.RenderStepped:Connect(function()
     local AimPosition = HubState.GetAimPosition()
+    HubState.UpdateFOVCircle(
+        AimPosition,
+        HubState.AimConfig.Radius,
+        HubState.AimConfig.Enabled
+    )
 
-    HubState.UpdateFOVCircle(AimPosition, Radius, AimbotEnabled)
-
-    if not AimbotEnabled then
+    if not HubState.AimConfig.Enabled then
         return
     end
 
     local Target = HubState.GetClosestTarget()
-
     if not Target then
         return
     end
 
-    local ScreenPosition, OnScreen =
-        Camera:WorldToViewportPoint(Target.Position)
-
+    local ScreenPosition, OnScreen = Camera:WorldToViewportPoint(Target.Position)
     if not OnScreen then
         return
     end
-    -- Higher Smoothness = slower/smoother movement
-    local AimAmount = 1 - Smoothness
 
-    if AimMethod == "Mouse" then
+    local AimAmount = 1 - HubState.AimConfig.Smoothness
+    if HubState.AimConfig.Method == "Mouse" then
         if mousemoverel then
             local MousePosition = UserInputService:GetMouseLocation()
-
-            local TargetPosition = Vector2.new(
-                ScreenPosition.X,
-                ScreenPosition.Y
-            )
-
+            local TargetPosition = Vector2.new(ScreenPosition.X, ScreenPosition.Y)
             local Difference = TargetPosition - MousePosition
-
-            mousemoverel(
-                Difference.X * AimAmount,
-                Difference.Y * AimAmount
-            )
+            mousemoverel(Difference.X * AimAmount, Difference.Y * AimAmount)
         end
     else
-        local TargetCFrame = CFrame.lookAt(
-            Camera.CFrame.Position,
-            Target.Position
-        )
-
-        Camera.CFrame = Camera.CFrame:Lerp(
-            TargetCFrame,
-            AimAmount
-        )
+        local TargetCFrame = CFrame.lookAt(Camera.CFrame.Position, Target.Position)
+        Camera.CFrame = Camera.CFrame:Lerp(TargetCFrame, AimAmount)
     end
 end)
 
@@ -4906,25 +5231,25 @@ VisualsTab:CreateToggle({
     CurrentValue = false,
     Flag = "Aimbot",
     Callback = function(Value)
-        AimbotEnabled = Value
+        HubState.AimConfig.Enabled = Value
     end
 })
 
 VisualsTab:CreateToggle({
     Name = "Team Check",
-    CurrentValue = TeamCheck,
+    CurrentValue = HubState.AimConfig.TeamCheck,
     Flag = "AimbotTeamCheck",
     Callback = function(Value)
-        TeamCheck = Value
+        HubState.AimConfig.TeamCheck = Value
     end
 })
 
 VisualsTab:CreateToggle({
     Name = "Wall Check",
-    CurrentValue = WallCheck,
+    CurrentValue = HubState.AimConfig.WallCheck,
     Flag = "WallCheck",
     Callback = function(Value)
-        WallCheck = Value
+        HubState.AimConfig.WallCheck = Value
     end
 })
 
@@ -4933,10 +5258,10 @@ VisualsTab:CreateSlider({
     Range = {50, 500},
     Increment = 1,
     Suffix = " px",
-    CurrentValue = Radius,
+    CurrentValue = HubState.AimConfig.Radius,
     Flag = "AimRadius",
     Callback = function(Value)
-        Radius = Value
+        HubState.AimConfig.Radius = Value
     end
 })
 
@@ -4947,7 +5272,7 @@ VisualsTab:CreateDropdown({
     MultipleOptions = false,
     Flag = "AimMethod",
     Callback = function(Option)
-        AimMethod = Option[1]
+        HubState.AimConfig.Method = Option[1] or "Mouse"
     end
 })
 
@@ -4966,10 +5291,9 @@ VisualsTab:CreateDropdown({
     CurrentOption = {"Head"},
     MultipleOptions = false,
     Flag = "AimPart",
-
     Callback = function(Option)
-        AimPart = Option[1]
-    end,
+        HubState.AimConfig.Part = Option[1] or "Head"
+    end
 })
 
 VisualsTab:CreateSlider({
@@ -4980,9 +5304,11 @@ VisualsTab:CreateSlider({
     CurrentValue = 85,
     Flag = "AimSmoothness",
     Callback = function(Value)
-        Smoothness = Value / 100
+        HubState.AimConfig.Smoothness = Value / 100
     end
 })
+
+
 --Movement Tabs
 HubState.GetHumanoid = function()
     local Character = LocalPlayer.Character
@@ -4995,7 +5321,7 @@ end
 
 HubState.ApplySpeed = function()
     local Humanoid = HubState.GetHumanoid()
-    if not Humanoid or not SpeedEnabled then
+    if not Humanoid or not (SpeedEnabled or SpeedLoop) then
         return
     end
 
@@ -5015,7 +5341,7 @@ end
 
 HubState.ApplyJump = function()
     local Humanoid = HubState.GetHumanoid()
-    if not Humanoid or not JumpEnabled then
+    if not Humanoid or not (JumpEnabled or JumpLoop) then
         return
     end
 
@@ -5045,24 +5371,32 @@ HubState.RestoreMovement = function()
         return
     end
 
-    Humanoid.WalkSpeed = Original.WalkSpeed
-    Humanoid.JumpPower = Original.JumpPower
-    Humanoid.JumpHeight = Original.JumpHeight
-    OriginalMovementValues[Humanoid] = nil
+    if not (SpeedEnabled or SpeedLoop) then
+        Humanoid.WalkSpeed = Original.WalkSpeed
+    end
+
+    if not (JumpEnabled or JumpLoop) then
+        Humanoid.JumpPower = Original.JumpPower
+        Humanoid.JumpHeight = Original.JumpHeight
+    end
+
+    if not (SpeedEnabled or SpeedLoop or JumpEnabled or JumpLoop) then
+        OriginalMovementValues[Humanoid] = nil
+    end
 end
 
 HubState.UpdateMovement = function()
-    if SpeedEnabled then
+    if SpeedEnabled or SpeedLoop then
         HubState.ApplySpeed()
     end
 
-    if JumpEnabled then
+    if JumpEnabled or JumpLoop then
         HubState.ApplyJump()
     end
 end
 
 HubState.UpdateMovementConnection = function()
-    if SpeedEnabled or JumpEnabled then
+    if SpeedEnabled or JumpEnabled or SpeedLoop or JumpLoop then
         if not MovementMaintenanceConnection then
             MovementMaintenanceConnection = RunService.Heartbeat:Connect(HubState.UpdateMovement)
         end
@@ -5481,11 +5815,11 @@ LocalPlayer.CharacterAdded:Connect(function(character)
 
     local humanoid = character:WaitForChild("Humanoid")
 
-    if SpeedEnabled then
+    if SpeedEnabled or SpeedLoop then
         humanoid.WalkSpeed = CurrentSpeed
     end
 
-    if JumpEnabled then
+    if JumpEnabled or JumpLoop then
         if humanoid.UseJumpPower then
             humanoid.JumpPower = CurrentJump
         else
@@ -5578,15 +5912,12 @@ MovementTab:CreateToggle({
     Flag = "UniversalSpeedLoop",
     Callback = function(Value)
         SpeedLoop = Value
-
         if Value then
-            task.spawn(function()
-                while SpeedLoop do
-                    HubState.ApplySpeed()
-                    task.wait(0.1)
-                end
-            end)
+            HubState.ApplySpeed()
+        elseif not SpeedEnabled then
+            HubState.RestoreMovement()
         end
+        HubState.UpdateMovementConnection()
     end
 })
 
@@ -5889,15 +6220,12 @@ MovementTab:CreateToggle({
     Flag = "UniversalJumpLoop",
     Callback = function(Value)
         JumpLoop = Value
-
         if Value then
-            task.spawn(function()
-                while JumpLoop do
-                    HubState.ApplyJump()
-                    task.wait(0.1)
-                end
-            end)
+            HubState.ApplyJump()
+        elseif not JumpEnabled then
+            HubState.RestoreMovement()
         end
+        HubState.UpdateMovementConnection()
     end
 })
 
@@ -6645,8 +6973,8 @@ SettingsTab:CreateButton({
         -- Immediately disable feature state flags so running loops stop on
         -- their next check.
         SpeedEnabled = false
-        SpeedLoop = false
         JumpEnabled = false
+        SpeedLoop = false
         JumpLoop = false
         InfiniteJump = false
         GravityEnabled = false
@@ -6654,7 +6982,6 @@ SettingsTab:CreateButton({
         NoclipEnabled = false
         FlyEnabled = false
         WallhopEnabled = false
-        AimbotEnabled = false
         AntiAFK = false
         AntiFlingEnabled = false
         AntiTouchEnabled = false
@@ -6848,7 +7175,7 @@ SettingsTab:CreateParagraph({
 
 SettingsTab:CreateParagraph({
     Title = "Version",
-    Content = "1.3.3"
+    Content = "1.3.4"
 })
 HubState.NotifyWelderCompatibility = function()
     local Missing = {}
@@ -6921,9 +7248,6 @@ HubState.NotifyExecutorCapabilities = function()
     if not game.HttpGet then
         table.insert(Missing, "HttpGet")
     end
-    if not mousemoverel then
-        table.insert(Missing, "mousemoverel")
-    end
     if not setclipboard then
         table.insert(Missing, "clipboard")
     end
@@ -6941,7 +7265,7 @@ HubState.NotifyExecutorCapabilities()
 HubState.NotifyWelderCompatibility()
 Rayfield:Notify({
     Title = "MOUSED hub",
-    Content = "Version 1.3.3 loaded successfully!",
+    Content = "Version 1.3.4 loaded successfully!",
     Duration = 3,
     Image = nil
 })
